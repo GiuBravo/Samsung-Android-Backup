@@ -1,0 +1,276 @@
+﻿# LEGADO/motor MTP — preferivel: .\Backup-Android.ps1 Backup -DeviceMatch "S23 FE" -DeviceName "..."
+<#
+.SYNOPSIS
+  Backup a partir de telefone conectado via MTP (Este Computador), usando backup-rules.json.
+
+.DESCRIPTION
+  O Windows expoe Samsung/Android como MTP, sem letra de unidade — robocopy nao funciona.
+  Este script usa Shell.Application para comparar e copiar.
+
+.EXAMPLE
+  .\Backup-FromMtp.ps1 -DeviceMatch "S23 FE" -DeviceName "Galaxy S23 FE SM-S711B DS" -DryRun
+  .\Backup-FromMtp.ps1 -DeviceMatch "S23 FE" -DeviceName "Galaxy S23 FE SM-S711B DS"
+#>
+[CmdletBinding()]
+param(
+  [Parameter(Mandatory)][string]$DeviceMatch,
+  [Parameter(Mandatory)][string]$DeviceName,
+  [string]$BackupRoot = "E:\Samsung",
+  [string]$StorageName = "Armazenamento interno",
+  [switch]$DryRun,
+  [switch]$IncludeRebaixavel,
+  [switch]$IncludeVerificar,
+  [switch]$IncludeApk,
+  [string[]]$OnlyPaths
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+$here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+. (Join-Path $here "Backup-Rules.ps1")
+
+$rules = Import-AndroidBackupRules -RulesPath (Join-Path $BackupRoot "backup-rules.json")
+$safeName = New-SafeDeviceFolderName -Name $DeviceName
+$destRoot = Join-Path $BackupRoot $safeName
+New-Item -ItemType Directory -Force -Path $destRoot | Out-Null
+$reportsDir = Join-Path $BackupRoot "backup-reports"
+New-Item -ItemType Directory -Force -Path $reportsDir | Out-Null
+
+function Get-MtpDeviceRoot {
+  param([string]$Match, [string]$Storage)
+  $shell = New-Object -ComObject Shell.Application
+  $phoneItem = $null
+  foreach ($it in $shell.NameSpace(17).Items()) {
+    if ($it.Name -like "*$Match*") { $phoneItem = $it; break }
+  }
+  if (-not $phoneItem) { throw "Dispositivo MTP '*$Match*' nao encontrado em Este Computador." }
+  $storageItem = $null
+  foreach ($it in $phoneItem.GetFolder.Items()) {
+    if ($it.Name -eq $Storage) { $storageItem = $it; break }
+  }
+  if (-not $storageItem) { throw "Pasta '$Storage' nao encontrada no dispositivo." }
+  return [PSCustomObject]@{ Shell = $shell; RootFolder = $storageItem.GetFolder; PhoneName = $phoneItem.Name }
+}
+
+function Find-MtpChildItem {
+  param($Folder, [string]$Name)
+  foreach ($it in $Folder.Items()) {
+    if ($it.Name -eq $Name) { return $it }
+  }
+  return $null
+}
+
+function Get-MtpFolderByRelPath {
+  param($RootFolder, [string]$RelPath)
+  if ([string]::IsNullOrWhiteSpace($RelPath) -or $RelPath -eq "." ) { return $RootFolder }
+  $cur = $RootFolder
+  foreach ($part in ($RelPath -split '[\\/]' | Where-Object { $_ })) {
+    $item = Find-MtpChildItem -Folder $cur -Name $part
+    if (-not $item) { return $null }
+    if (-not $item.IsFolder) { throw "Caminho MTP nao e pasta: $RelPath" }
+    $cur = $item.GetFolder
+  }
+  return $cur
+}
+
+function Wait-FileStable {
+  param([string]$Path, [int]$TimeoutSec = 3600)
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  $last = -1L
+  $stableHits = 0
+  while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
+    if (Test-Path -LiteralPath $Path) {
+      $len = (Get-Item -LiteralPath $Path -Force).Length
+      if ($len -gt 0 -and $len -eq $last) {
+        $stableHits++
+        if ($stableHits -ge 3) { return $true }
+      }
+      else { $stableHits = 0; $last = $len }
+    }
+    Start-Sleep -Seconds 2
+  }
+  return $false
+}
+
+function Copy-MtpItemToDisk {
+  param($Shell, $MtpItem, [string]$DestDir, [string]$ExpectedName, [switch]$IsFolder)
+  New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
+  $destNs = $Shell.NameSpace($DestDir)
+  if (-not $destNs) { throw "Falha ao abrir destino Shell: $DestDir" }
+  # 16 = Yes to All
+  $destNs.CopyHere($MtpItem, 16)
+  $target = Join-Path $DestDir $ExpectedName
+  if ($IsFolder) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while (-not (Test-Path -LiteralPath $target) -and $sw.Elapsed.TotalSeconds -lt 120) {
+      Start-Sleep -Seconds 1
+    }
+    if (-not (Test-Path -LiteralPath $target)) { throw "Pasta nao apareceu no destino: $target" }
+    # best-effort wait: folder exists
+    Start-Sleep -Seconds 3
+    return $target
+  }
+  if (-not (Wait-FileStable -Path $target -TimeoutSec 7200)) {
+    throw "Timeout aguardando copia: $target"
+  }
+  return $target
+}
+
+function Should-CopyRel([string]$Rel) {
+  if ($OnlyPaths -and $OnlyPaths.Count -gt 0) {
+    foreach ($o in $OnlyPaths) {
+      $on = $o.Replace("/", "\")
+      $rn = $Rel.Replace("/", "\")
+      if ($rn -eq $on -or $rn.StartsWith("$on\", [StringComparison]::OrdinalIgnoreCase) -or $on.StartsWith("$rn\", [StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+      }
+    }
+    return $false
+  }
+  return $true
+}
+
+$mtp = Get-MtpDeviceRoot -Match $DeviceMatch -Storage $StorageName
+Write-Host "Telefone : $($mtp.PhoneName)"
+Write-Host "Destino  : $destRoot"
+Write-Host ""
+
+$log = [System.Collections.Generic.List[object]]::new()
+$copied = 0
+$skipped = 0
+$missingActions = [System.Collections.Generic.List[object]]::new()
+
+function Queue-Missing {
+  param([string]$Rel, [string]$Class, [string]$Action, $MtpItem, [bool]$IsFolder, [string]$SizeText, [string]$ModText)
+  $missingActions.Add([PSCustomObject]@{
+      Rel = $Rel; Class = $Class; Action = $Action; Item = $MtpItem
+      IsFolder = $IsFolder; SizeText = $SizeText; ModText = $ModText
+    }) | Out-Null
+}
+
+function Walk-Compare {
+  param($MtpFolder, [string]$Rel, [int]$MaxDepth, [int]$Depth = 0)
+  if (-not $MtpFolder) { return }
+  $backupPath = if ($Rel) { Join-Path $destRoot ($Rel.Replace("/", [IO.Path]::DirectorySeparatorChar)) } else { $destRoot }
+
+  foreach ($it in @($MtpFolder.Items())) {
+    $name = $it.Name
+    $childRel = if ($Rel) { "$Rel/$name" } else { $name }
+    if (-not (Should-CopyRel $childRel)) { continue }
+
+    # skip phone trash
+    if ($name -eq '.$Trash$' -or $name -eq '.Trash' -or $name -eq '.thumbnails') {
+      $script:skipped++
+      $log.Add([PSCustomObject]@{ path = $childRel; action = "skipped"; class = "descartavel"; reason = "trash/thumbnails" }) | Out-Null
+      continue
+    }
+
+    $pkg = $null
+    if ($childRel -match '(?i)^Android/(data|obb|media)/([^/]+)') { $pkg = $Matches[2] }
+    $class = Get-AndroidPathClass -Rules $rules -RelPath $childRel -PackageName $pkg
+    if ($childRel -match '(?i)^APK(/|$)' -and -not $IncludeApk -and -not $IncludeRebaixavel) {
+      $class = "rebaixavel"
+    }
+
+    $behavior = Get-AndroidBackupBehavior -Rules $rules -Class $class -IncludeRebaixavel:$IncludeRebaixavel -IncludeVerificar:$IncludeVerificar
+    $sz = $MtpFolder.GetDetailsOf($it, 2)
+    $md = $MtpFolder.GetDetailsOf($it, 3)
+    $destItem = Join-Path $backupPath $name
+
+    if ($behavior -eq "skip" -or $behavior -eq "skip_review") {
+      $script:skipped++
+      $log.Add([PSCustomObject]@{ path = $childRel; action = $behavior; class = $class; size = $sz; modified = $md }) | Out-Null
+      continue
+    }
+
+    $exists = Test-Path -LiteralPath $destItem
+    if ($it.IsFolder) {
+      if (-not $exists) {
+        Queue-Missing -Rel $childRel -Class $class -Action "copy_folder" -MtpItem $it -IsFolder $true -SizeText $sz -ModText $md
+      }
+      elseif ($Depth -lt $MaxDepth) {
+        Walk-Compare -MtpFolder $it.GetFolder -Rel $childRel -MaxDepth $MaxDepth -Depth ($Depth + 1)
+      }
+    }
+    else {
+      if (-not $exists) {
+        Queue-Missing -Rel $childRel -Class $class -Action "copy_file" -MtpItem $it -IsFolder $false -SizeText $sz -ModText $md
+      }
+      else {
+        # Exists: optional newer check by parsed date
+        try {
+          $pdt = [datetime]::Parse($md)
+          $b = Get-Item -LiteralPath $destItem -Force
+          if ($pdt -gt $b.LastWriteTime.AddMinutes(2) -and $b.Length -ge 0) {
+            # If phone reports newer and sizes may differ, re-copy file
+            Queue-Missing -Rel $childRel -Class $class -Action "update_file" -MtpItem $it -IsFolder $false -SizeText $sz -ModText $md
+          }
+        }
+        catch { }
+      }
+    }
+  }
+}
+
+# Depth strategy: shallow for huge trees, deeper for critical
+Walk-Compare -MtpFolder $mtp.RootFolder -Rel "" -MaxDepth 0
+# Important trees deeper
+foreach ($pair in @(
+    @{ Rel = "DCIM"; Depth = 2 },
+    @{ Rel = "Download"; Depth = 1 },
+    @{ Rel = "Documents"; Depth = 2 },
+    @{ Rel = "Pictures"; Depth = 1 },
+    @{ Rel = "Movies"; Depth = 1 },
+    @{ Rel = "Music"; Depth = 1 },
+    @{ Rel = "Recordings"; Depth = 2 },
+    @{ Rel = "Android/media/com.whatsapp/WhatsApp/Databases"; Depth = 1 },
+    @{ Rel = "Android/media/com.whatsapp/WhatsApp/Backups"; Depth = 1 },
+    @{ Rel = "Android/data/org.telegram.messenger/files"; Depth = 2 }
+  )) {
+  $folder = Get-MtpFolderByRelPath -RootFolder $mtp.RootFolder -RelPath $pair.Rel
+  if ($folder) {
+    Walk-Compare -MtpFolder $folder -Rel $pair.Rel -MaxDepth $pair.Depth
+  }
+}
+
+Write-Host ("Pendencias encontradas: {0}" -f $missingActions.Count)
+$missingActions | Sort-Object Class, Rel | ForEach-Object {
+  "  [{0,-11}] {1,-10} {2,-12} {3}" -f $_.Action, $_.Class, $_.SizeText, $_.Rel
+}
+
+if ($DryRun) {
+  Write-Host "`nDryRun: nenhuma copia feita." -ForegroundColor Yellow
+}
+else {
+  foreach ($job in $missingActions) {
+    $destParent = Join-Path $destRoot ((Split-Path $job.Rel -Parent).Replace("/", [IO.Path]::DirectorySeparatorChar))
+    if ([string]::IsNullOrWhiteSpace((Split-Path $job.Rel -Parent))) { $destParent = $destRoot }
+    Write-Host ("Copying {0} ..." -f $job.Rel) -ForegroundColor Cyan
+    try {
+      Copy-MtpItemToDisk -Shell $mtp.Shell -MtpItem $job.Item -DestDir $destParent -ExpectedName (Split-Path $job.Rel -Leaf) -IsFolder:$job.IsFolder | Out-Null
+      $copied++
+      $log.Add([PSCustomObject]@{ path = $job.Rel; action = "copied"; class = $job.Class; size = $job.SizeText; modified = $job.ModText }) | Out-Null
+      Write-Host "  OK" -ForegroundColor Green
+    }
+    catch {
+      $log.Add([PSCustomObject]@{ path = $job.Rel; action = "error"; class = $job.Class; detail = "$_" }) | Out-Null
+      Write-Host "  ERRO: $_" -ForegroundColor Red
+    }
+  }
+}
+
+$stamp = Get-Date -Format "yyyy-MM-dd-HHmmss"
+$reportPath = Join-Path $reportsDir "backup-mtp-$safeName-$stamp.json"
+[PSCustomObject]@{
+  timestamp = (Get-Date).ToString("o")
+  phone     = $mtp.PhoneName
+  device    = $safeName
+  dryRun    = [bool]$DryRun
+  pending   = @($missingActions | Select-Object Rel, Class, Action, SizeText, ModText)
+  log       = $log
+  copied    = $copied
+  skipped   = $skipped
+} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $reportPath -Encoding UTF8
+
+Write-Host "`nRelatorio: $reportPath"
+Write-Host ("Copied={0} SkippedPolicy={1} PendingListed={2}" -f $copied, $skipped, $missingActions.Count)

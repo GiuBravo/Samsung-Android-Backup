@@ -1,0 +1,218 @@
+{
+  "version": 2,
+  "updated": "2026-12-01",
+  "description": "Politica compartilhada de backup Android em E:\\Samsung. Classifica pastas para scripts e revisoes manuais.",
+  "classes": {
+    "descartavel": {
+      "behavior": "never_copy",
+      "meaning": "Nunca copiar para o backup (cache, lixeira, temporarios)."
+    },
+    "rebaixavel": {
+      "behavior": "skip_unless_exception",
+      "meaning": "Nao copiar por padrao; conteudo recuperavel via conta/loja. Excecoes listadas em exceptions."
+    },
+    "importante": {
+      "behavior": "always_copy",
+      "meaning": "Copiar sempre no backup do dispositivo."
+    },
+    "critico": {
+      "behavior": "always_copy_keep_history",
+      "meaning": "Copiar sempre e preferir historico/versoes (nao sobrescrever cegamente)."
+    }
+  },
+  "pathRules": [
+    {
+      "class": "descartavel",
+      "match": "glob",
+      "patterns": [
+        "Android/.Trash",
+        "Android/.Trash/**",
+        "Android/data/*/cache",
+        "Android/data/*/cache/**",
+        "**/cache/**",
+        "**/.thumbnails/**",
+        "**/lost+found/**"
+      ],
+      "reason": "Lixeira Samsung, caches de apps e miniaturas regeneraveis."
+    },
+    {
+      "class": "rebaixavel",
+      "match": "glob",
+      "patterns": [
+        "Android/obb",
+        "Android/obb/**"
+      ],
+      "reason": "Pacotes OBB de jogos/apps; reinstalaveis pela loja."
+    },
+    {
+      "class": "rebaixavel",
+      "match": "package",
+      "packages": [
+        "com.android.chrome",
+        "com.brave.browser",
+        "org.mozilla.firefox",
+        "com.android.vending",
+        "com.google.android.youtube",
+        "com.google.android.apps.maps",
+        "com.google.android.googlequicksearchbox",
+        "com.netflix.mediaclient",
+        "com.spotify.music",
+        "deezer.android.app",
+        "fm.last.android",
+        "com.facebook.appmanager",
+        "com.facebook.katana",
+        "com.facebook.orca",
+        "com.instagram.android",
+        "com.twitter.android",
+        "com.reddit.frontpage",
+        "com.shopee.br",
+        "com.alibaba.aliexpresshd",
+        "com.skype.raider",
+        "com.google.android.gm",
+        "com.yahoo.mobile.client.android.mail",
+        "com.ubercab",
+        "com.android.providers.media",
+        "com.android.systemui",
+        "com.samsung.android.game.gamehome",
+        "com.samsung.android.rubin.app"
+      ],
+      "appliesTo": ["Android/data/<package>", "Android/data/<package>/**"],
+      "reason": "Cache/streaming/loja/redes; rebaixavel com conta ou regeneravel."
+    },
+    {
+      "class": "rebaixavel",
+      "match": "packagePrefix",
+      "prefixes": [
+        "com.DuelistsUnite.",
+        "com.panoramik.",
+        "jp.konami.",
+        "com.riotgames.",
+        "com.nekki.",
+        "com.kitkagames.",
+        "com.CrossReality.",
+        "com.ea.game.",
+        "com.kiloo.",
+        "com.innersloth.",
+        "com.outfit7.",
+        "com.rovio.",
+        "com.nintendo.",
+        "pl.idreams.",
+        "com.redbull.",
+        "com.mojang."
+      ],
+      "appliesTo": ["Android/data/<package>", "Android/data/<package>/**", "Android/obb/<package>", "Android/obb/<package>/**"],
+      "reason": "Jogos e assets; em geral reinstalaveis (saves so locais = excecao humana)."
+    },
+    {
+      "class": "critico",
+      "match": "glob",
+      "patterns": [
+        "DCIM",
+        "DCIM/**",
+        "Documents",
+        "Documents/**",
+        "Pictures",
+        "Pictures/**",
+        "Recordings",
+        "Recordings/**",
+        "Android/media/com.whatsapp",
+        "Android/media/com.whatsapp/**",
+        "WhatsApp",
+        "WhatsApp/**"
+      ],
+      "reason": "Fotos, documentos e midia WhatsApp; recuperacao na nuvem nao e garantida."
+    },
+    {
+      "class": "importante",
+      "match": "glob",
+      "patterns": [
+        "Music",
+        "Music/**",
+        "Movies",
+        "Movies/**",
+        "Download",
+        "Download/**",
+        "Books",
+        "Books/**",
+        "Audiobooks",
+        "Audiobooks/**",
+        "Android/data/org.telegram.messenger/files",
+        "Android/data/org.telegram.messenger/files/**"
+      ],
+      "reason": "Biblioteca local e arquivos Telegram salvos; Telegram cache continua descartavel."
+    },
+    {
+      "class": "critico",
+      "match": "package",
+      "packages": [
+        "com.whatsapp"
+      ],
+      "appliesTo": ["Android/data/<package>", "Android/data/<package>/**", "Android/media/<package>", "Android/media/<package>/**"],
+      "reason": "Dados e midia WhatsApp; databases/backups locais podem ser necessarios para restore."
+    },
+    {
+      "class": "importante",
+      "match": "package",
+      "packages": [
+        "com.simplescan.scanner",
+        "com.appxy.tinyscanner",
+        "com.adobe.lrmobile",
+        "com.cardinalblue.piccollage.google",
+        "com.ginnypix.kujicam",
+        "com.wikiloc.wikilocandroid",
+        "_com.maxmpz.audioplayer",
+        "com.maxmpz.audioplayer",
+        "com.samsung.android.app.notes",
+        "com.sec.android.app.voicenote",
+        "com.thinkyeah.galleryvault",
+        "com.sec.android.gallery3d"
+      ],
+      "appliesTo": ["Android/data/<package>", "Android/data/<package>/**", "Android/media/<package>", "Android/media/<package>/**"],
+      "reason": "Scans, edicoes, trilhas, notas e midia local potencialmente unica."
+    },
+    {
+      "class": "descartavel",
+      "match": "packagePath",
+      "packages": ["org.telegram.messenger"],
+      "paths": ["Android/data/org.telegram.messenger/cache", "Android/data/org.telegram.messenger/cache/**"],
+      "reason": "Cache Telegram; midia volta da nuvem. files/ permanece importante."
+    }
+  ],
+  "topLevelDefaults": {
+    "Alarms": "importante",
+    "Notifications": "importante",
+    "Ringtones": "importante",
+    "Podcasts": "importante",
+    "log": "descartavel",
+    "Android": "evaluate_children"
+  },
+  "exceptions": {
+    "alwaysCopyEvenIfRebaixavel": [],
+    "neverDeleteFromExistingBackupWithoutConfirm": [
+      "Android/media/com.whatsapp",
+      "Android/data/org.telegram.messenger/files",
+      "DCIM",
+      "Documents",
+      "Music"
+    ]
+  },
+  "unknownPolicy": {
+    "Android/data/*": "verificar",
+    "Android/media/*": "importante",
+    "topLevelOther": "importante",
+    "default": "importante",
+    "note": "Android/data desconhecido = verificar (nao copiar por padrao). Demais pastas no raiz do aparelho = importante (conteudo do usuario)."
+  },
+  "reporting": {
+    "dir": "backup-reports",
+    "requiredFields": [
+      "timestamp",
+      "device",
+      "path",
+      "bytesFreed",
+      "class",
+      "reason",
+      "action"
+    ]
+  }
+}

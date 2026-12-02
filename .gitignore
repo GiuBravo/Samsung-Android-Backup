@@ -1,0 +1,20 @@
+# Local tools / large binaries
+tools/
+platform-tools/
+*.zip
+
+# Local reports and backups (never commit device data)
+backup-reports/
+Galaxy*/
+SM-*/
+[Cel*/
+*.crypt14
+*.db
+Thumbs.db
+desktop.ini
+
+# Editor / OS
+.vscode/
+.idea/
+*.log
+.DS_Store
