@@ -28,6 +28,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 . (Join-Path $here "Backup-Rules.ps1")
+. (Join-Path $here "lib\Progress.ps1")
 
 $rules = Import-AndroidBackupRules -RulesPath (Join-Path $BackupRoot "backup-rules.json")
 $safeName = New-SafeDeviceFolderName -Name $DeviceName
@@ -233,19 +234,30 @@ foreach ($pair in @(
   }
 }
 
-Write-Host ("Pendencias encontradas: {0}" -f $missingActions.Count)
-$missingActions | Sort-Object Class, Rel | ForEach-Object {
+Write-Phase ("Pendencias encontradas: {0}" -f $missingActions.Count)
+$show = @($missingActions | Sort-Object Class, Rel)
+$maxShow = 40
+$show | Select-Object -First $maxShow | ForEach-Object {
   "  [{0,-11}] {1,-10} {2,-12} {3}" -f $_.Action, $_.Class, $_.SizeText, $_.Rel
+}
+if ($show.Count -gt $maxShow) {
+  Write-Host ("  ... +{0} itens (ver relatorio JSON)" -f ($show.Count - $maxShow)) -ForegroundColor DarkGray
 }
 
 if ($DryRun) {
   Write-Host "`nDryRun: nenhuma copia feita." -ForegroundColor Yellow
 }
 else {
+  $total = $missingActions.Count
+  if ($total -eq 0) {
+    Write-Host "Nada a copiar — backup ja esta alinhado." -ForegroundColor Green
+  }
+  $i = 0
   foreach ($job in $missingActions) {
+    $i++
     $destParent = Join-Path $destRoot ((Split-Path $job.Rel -Parent).Replace("/", [IO.Path]::DirectorySeparatorChar))
     if ([string]::IsNullOrWhiteSpace((Split-Path $job.Rel -Parent))) { $destParent = $destRoot }
-    Write-Host ("Copying {0} ..." -f $job.Rel) -ForegroundColor Cyan
+    Write-Step -Index $i -Total $total -Message ("copy {0}" -f $job.Rel) -Activity "Copiando (MTP)"
     try {
       Copy-MtpItemToDisk -Shell $mtp.Shell -MtpItem $job.Item -DestDir $destParent -ExpectedName (Split-Path $job.Rel -Leaf) -IsFolder:$job.IsFolder | Out-Null
       $copied++
@@ -257,6 +269,7 @@ else {
       Write-Host "  ERRO: $_" -ForegroundColor Red
     }
   }
+  Write-StepDone -Activity "Copiando (MTP)"
 }
 
 $stamp = Get-Date -Format "yyyy-MM-dd-HHmmss"

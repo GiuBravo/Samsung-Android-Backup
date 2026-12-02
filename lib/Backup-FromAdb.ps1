@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Backup inteligente via ADB (adb pull), usando backup-rules.json.
 #>
@@ -20,6 +20,7 @@ $ErrorActionPreference = "Stop"
 
 $here = Split-Path -Parent $PSScriptRoot
 . (Join-Path $here "Backup-Rules.ps1")
+. (Join-Path $PSScriptRoot "Progress.ps1")
 
 if (-not $AdbPath) {
   $cands = @(
@@ -225,6 +226,7 @@ Write-Host "Remote    : $RemoteRoot"
 Write-Host "Destino   : $destRoot"
 Write-Host ""
 
+Write-Phase "1/3 Listando raiz do telefone"
 Walk-AdbRoot -Remote $RemoteRoot
 
 $deepTrees = @(
@@ -239,29 +241,42 @@ $deepTrees = @(
   "Android/media/com.whatsapp/WhatsApp/Backups",
   "Android/data/org.telegram.messenger/files"
 )
-foreach ($rel in $deepTrees) {
-  if (-not (Should-CopyRel $rel)) { continue }
-  $remote = "$RemoteRoot/$rel"
-  if (Test-AdbPath $remote) {
-    Compare-AdbTreeBulk -Rel $rel -Remote $remote
-  }
+$treesToScan = @($deepTrees | Where-Object { (Should-CopyRel $_) -and (Test-AdbPath "$RemoteRoot/$_") })
+Write-Phase ("2/3 Comparando pastas importantes ({0})" -f $treesToScan.Count)
+$scanIdx = 0
+foreach ($rel in $treesToScan) {
+  $scanIdx++
+  Write-Step -Index $scanIdx -Total $treesToScan.Count -Message ("scan {0}" -f $rel) -Activity "Comparando (ADB)"
+  Compare-AdbTreeBulk -Rel $rel -Remote "$RemoteRoot/$rel"
 }
+Write-StepDone -Activity "Comparando (ADB)"
 
-Write-Host ("Pendencias: {0}" -f $pending.Count)
-$pending | Sort-Object Class, Rel | ForEach-Object {
+Write-Phase ("3/3 Pendencias: {0}" -f $pending.Count)
+$show = @($pending | Sort-Object Class, Rel)
+$maxShow = 40
+$show | Select-Object -First $maxShow | ForEach-Object {
   "  [{0,-10}] {1,-11} {2}" -f $_.Action, $_.Class, $_.Rel
+}
+if ($show.Count -gt $maxShow) {
+  Write-Host ("  ... +{0} itens (ver relatorio JSON)" -f ($show.Count - $maxShow)) -ForegroundColor DarkGray
 }
 
 if ($DryRun) {
   Write-Host "`nDryRun: nenhuma copia feita." -ForegroundColor Yellow
 }
 else {
+  $total = $pending.Count
+  if ($total -eq 0) {
+    Write-Host "Nada a copiar — backup ja esta alinhado." -ForegroundColor Green
+  }
+  $i = 0
   foreach ($job in $pending) {
+    $i++
     $localParent = Join-Path $destRoot ((Split-Path $job.Rel -Parent).Replace("/", [IO.Path]::DirectorySeparatorChar))
     if ([string]::IsNullOrWhiteSpace((Split-Path $job.Rel -Parent))) { $localParent = $destRoot }
     New-Item -ItemType Directory -Force -Path $localParent | Out-Null
     $localTarget = Join-Path $destRoot ($job.Rel.Replace("/", [IO.Path]::DirectorySeparatorChar))
-    Write-Host ("adb pull {0} ..." -f $job.Rel) -ForegroundColor Cyan
+    Write-Step -Index $i -Total $total -Message ("pull {0}" -f $job.Rel) -Activity "Copiando (ADB)"
     if ($job.Action -eq "pull_dir") {
       New-Item -ItemType Directory -Force -Path $localTarget | Out-Null
       $r = Invoke-AdbExe -ArgList @("pull", $job.Remote, $localTarget)
@@ -279,6 +294,7 @@ else {
       $log.Add([PSCustomObject]@{ path = $job.Rel; action = "copied"; class = $job.Class }) | Out-Null
     }
   }
+  Write-StepDone -Activity "Copiando (ADB)"
 }
 
 $stamp = Get-Date -Format "yyyy-MM-dd-HHmmss"

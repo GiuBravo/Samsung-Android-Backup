@@ -28,7 +28,7 @@
 param(
   [Parameter(Position = 0)]
   [ValidateSet("Status", "Classify", "Backup", "CleanupWhatsAppDb", "Help")]
-  [string]$Mode = "Help",
+  [string]$Mode = "Status",
 
   [string]$BackupRoot = "E:\Samsung",
   [string]$DeviceName,
@@ -113,68 +113,161 @@ function Get-MtpPhoneNames {
 
 function Show-Help {
   @"
-Backup-Android.ps1  —  ferramenta unica
 
-USO RAPIDO
-  .\Backup-Android.ps1 Status
+USE SOMENTE ESTE ARQUIVO:
+  Backup-Android.ps1
+
+(Os outros .ps1 sao motores internos — ignore-os no dia a dia.)
+
+COMANDOS
+  .\Backup-Android.ps1
+      -> Status + checklist do que falta
+
   .\Backup-Android.ps1 Backup -DeviceName "Galaxy S23 FE SM-S711B DS" -DryRun
+      -> Simula o que ainda falta copiar (nao grava)
+
   .\Backup-Android.ps1 Backup -DeviceName "Galaxy S23 FE SM-S711B DS"
+      -> Copia o que falta (ADB se ligado; senao MTP)
+
   .\Backup-Android.ps1 Backup -Transport Mtp -DeviceMatch "S23 FE" -DeviceName "Galaxy S23 FE SM-S711B DS"
-  .\Backup-Android.ps1 Classify -DeviceName "Galaxy S23 FE SM-S711B DS"
+      -> Forca MTP
+
   .\Backup-Android.ps1 CleanupWhatsAppDb -DeviceName "Galaxy S23 FE SM-S711B DS" -AlsoPhone
+      -> Mantem so msgstore.db.crypt14 (PC + telefone via ADB)
 
-TRANSPORT (-Transport)
-  Auto  = ADB se disponivel, senao MTP (padrao)
-  Adb   = forcar ADB (Depuracao USB)
-  Mtp   = forcar MTP (Este Computador\Telefone) — exige -DeviceMatch
-  Disk  = pasta/letra local — exige -Source
-
-ARQUIVOS
-  Backup-Android.ps1     <- use este
-  backup-rules.json      <- politica
-  Backup-Rules.ps1       <- funcoes
-  lib\Backup-FromAdb.ps1 / Backup-FromMtp.ps1 / Backup-FromDisk.ps1
 "@ | Write-Host
+}
+
+function Get-DefaultDeviceName {
+  if ($DeviceName) { return $DeviceName }
+  $preferred = "Galaxy S23 FE SM-S711B DS"
+  if (Test-Path (Join-Path $BackupRoot $preferred)) { return $preferred }
+  return $null
+}
+
+function Write-Check {
+  param([bool]$Ok, [string]$Text, [string]$Hint = "")
+  if ($Ok) {
+    Write-Host ("  [OK] {0}" -f $Text) -ForegroundColor Green
+  }
+  else {
+    Write-Host ("  [  ] {0}" -f $Text) -ForegroundColor Yellow
+    if ($Hint) { Write-Host ("       -> {0}" -f $Hint) -ForegroundColor DarkYellow }
+  }
 }
 
 function Invoke-Status {
   New-Item -ItemType Directory -Force -Path $reportsDir | Out-Null
-  Write-Host "=== Status ===" -ForegroundColor Cyan
-  Write-Host "BackupRoot: $BackupRoot"
+  $dev = Get-DefaultDeviceName
 
+  Write-Host ""
+  Write-Host "========================================" -ForegroundColor Cyan
+  Write-Host " Backup Android — Status" -ForegroundColor Cyan
+  Write-Host "========================================" -ForegroundColor Cyan
+  Write-Host "Pasta dos backups: $BackupRoot"
+  Write-Host "Script unico:      Backup-Android.ps1"
+  if ($dev) { Write-Host "Dispositivo foco:  $dev" }
+
+  Write-Host "`nConexao" -ForegroundColor White
   $adb = Get-AdbState
+  $adbOk = $false
   if ($adb.Available) {
-    Write-Host "ADB: $($adb.Path)"
-    $devs = @($adb.Devices)
-    if ($devs.Count -eq 0) {
-      Write-Host "ADB devices: (nenhum). Ligue Depuracao USB e autorize o PC." -ForegroundColor Yellow
+    $devs = @($adb.Devices | Where-Object { $_.State -eq "device" })
+    $adbOk = $devs.Count -ge 1
+    if ($adbOk) {
+      $model = (& $adb.Path shell getprop ro.product.model 2>$null | Out-String).Trim()
+      Write-Check $true ("ADB conectado ({0})" -f $(if ($model) { $model } else { $devs[0].Serial }))
     }
     else {
-      $devs | ForEach-Object { Write-Host ("ADB device: {0}  [{1}]" -f $_.Serial, $_.State) }
-      try {
-        $model = (& $adb.Path shell getprop ro.product.model 2>$null | Out-String).Trim()
-        $manuf = (& $adb.Path shell getprop ro.product.manufacturer 2>$null | Out-String).Trim()
-        if ($model) { Write-Host "Telefone ADB: $manuf $model" }
-      } catch { }
+      Write-Check $false "ADB instalado, mas sem device autorizado" "Ligue Depuracao USB e aceite no celular"
     }
   }
   else {
-    Write-Host "ADB: nao instalado (esperado em $BackupRoot\tools\platform-tools\adb.exe)" -ForegroundColor Yellow
+    Write-Check $false "ADB nao encontrado" "Coloque platform-tools em $BackupRoot\tools\platform-tools\"
   }
 
   $mtp = @(Get-MtpPhoneNames)
   if ($mtp.Count -gt 0) {
-    Write-Host "MTP visivel em Este Computador:"
-    $mtp | ForEach-Object { Write-Host "  - $_" }
+    Write-Check $true ("MTP visivel: {0}" -f ($mtp -join ", "))
   }
   else {
-    Write-Host "MTP: nenhum telefone listado."
+    Write-Check $false "MTP nao listado em Este Computador" "Opcional se ADB estiver ok"
   }
 
-  Write-Host "`nPastas de backup:"
-  Get-ChildItem -LiteralPath $BackupRoot -Directory -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -notmatch '^(tools|backup-reports|lib)$' -and $_.Name -notlike '*.ps1' } |
-    ForEach-Object { Write-Host ("  - {0}" -f $_.Name) }
+  Write-Host "`nChecklist (S23 FE / dispositivo foco)" -ForegroundColor White
+  $waPhoneOk = $false
+  $waBackupOk = $false
+  $backupFolderOk = $false
+
+  if ($dev) {
+    $backupFolderOk = Test-Path (Join-Path $BackupRoot $dev)
+    Write-Check $backupFolderOk ("Pasta de backup existe: {0}" -f $dev)
+
+    $dbBackup = Join-Path $BackupRoot "$dev\Android\media\com.whatsapp\WhatsApp\Databases"
+    if (Test-Path $dbBackup) {
+      $dbs = @(Get-ChildItem -LiteralPath $dbBackup -File -Force -EA SilentlyContinue)
+      $waBackupOk = ($dbs.Count -eq 1 -and $dbs[0].Name -eq $KeepDbName)
+      if ($waBackupOk) {
+        Write-Check $true "WhatsApp Databases no PC: so msgstore.db.crypt14"
+      }
+      else {
+        Write-Check $false ("WhatsApp Databases no PC: {0} arquivo(s)" -f $dbs.Count) "Rode CleanupWhatsAppDb"
+      }
+    }
+    else {
+      Write-Check $false "WhatsApp Databases ainda nao estao no backup" "Rode Backup"
+    }
+
+    if ($adbOk) {
+      $listing = & $adb.Path shell "ls '/sdcard/Android/media/com.whatsapp/WhatsApp/Databases'" 2>$null
+      $phoneDbs = @($listing | Where-Object { $_ -and $_.Trim() -ne "" } | ForEach-Object { $_.Trim() })
+      $waPhoneOk = ($phoneDbs.Count -eq 1 -and $phoneDbs[0] -eq $KeepDbName)
+      if ($waPhoneOk) {
+        Write-Check $true "WhatsApp Databases no telefone: so msgstore.db.crypt14"
+      }
+      else {
+        Write-Check $false ("WhatsApp Databases no telefone: {0} arquivo(s)" -f $phoneDbs.Count) "Rode CleanupWhatsAppDb -AlsoPhone"
+      }
+    }
+    else {
+      Write-Check $false "Nao deu para checar Databases no telefone (sem ADB)"
+    }
+  }
+  else {
+    Write-Check $false "Nenhum DeviceName padrao encontrado" "Passe -DeviceName 'Galaxy ...'"
+  }
+
+  Write-Host "`nO que fazer agora" -ForegroundColor White
+  $next = @()
+  if (-not $adbOk -and $mtp.Count -eq 0) {
+    $next += "Conecte o celular (ADB recomendado) e rode: .\Backup-Android.ps1"
+  }
+  if ($dev -and -not $waBackupOk) {
+    $next += ".\Backup-Android.ps1 CleanupWhatsAppDb -DeviceName `"$dev`""
+  }
+  if ($dev -and $adbOk -and -not $waPhoneOk) {
+    $next += ".\Backup-Android.ps1 CleanupWhatsAppDb -DeviceName `"$dev`" -AlsoPhone"
+  }
+  if ($dev -and $backupFolderOk) {
+    $next += ".\Backup-Android.ps1 Backup -DeviceName `"$dev`" -DryRun"
+    $next += ".\Backup-Android.ps1 Backup -DeviceName `"$dev`""
+  }
+
+  if ($next.Count -eq 0) {
+    Write-Host "  Nada urgente na checklist. Para ver se falta midia nova:" -ForegroundColor Green
+    if ($dev) {
+      Write-Host ("  .\Backup-Android.ps1 Backup -DeviceName `"{0}`" -DryRun" -f $dev)
+    }
+  }
+  else {
+    $step = 1
+    foreach ($cmd in $next) {
+      Write-Host ("  {0}. {1}" -f $step, $cmd) -ForegroundColor Cyan
+      $step++
+    }
+  }
+
+  Write-Host "`nAjuda: .\Backup-Android.ps1 Help" -ForegroundColor DarkGray
 }
 
 function Invoke-Classify {
@@ -184,12 +277,13 @@ function Invoke-Classify {
   if (-not (Test-Path -LiteralPath $devPath)) { throw "Pasta nao encontrada: $devPath" }
 
   # Reuse classifier logic via calling existing script if present, else inline light version
-  $legacy = Join-Path $here "Classify-AndroidBackup.ps1"
+  $legacy = Join-Path $here "legacy\Classify-AndroidBackup.ps1"
+  if (-not (Test-Path $legacy)) { $legacy = Join-Path $here "Classify-AndroidBackup.ps1" }
   if (Test-Path $legacy) {
     & $legacy -Root $BackupRoot -Device (Split-Path $devPath -Leaf) -MinSizeMB $MinSizeMB
     return
   }
-  throw "Classify interno ainda nao embutido; mantenha Classify-AndroidBackup.ps1 ou use Backup."
+  throw "Classificador nao encontrado em legacy\Classify-AndroidBackup.ps1"
 }
 
 function Invoke-CleanupWhatsAppDb {
