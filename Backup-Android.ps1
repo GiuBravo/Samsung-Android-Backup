@@ -38,6 +38,9 @@ param(
   [string]$KeepDbName = "msgstore.db.crypt14",
   [string]$WhatsAppDbRel = "Android/media/com.whatsapp/WhatsApp/Databases",
 
+  [ValidateSet("Auto", "Adb", "Mtp", "Disk")]
+  [string]$Transport = "Auto",
+
   [switch]$DryRun,
   [switch]$AlsoPhone,
   [switch]$IncludeRebaixavel,
@@ -69,10 +72,11 @@ function Get-AdbPath {
 }
 
 function Invoke-Adb {
-  param([Parameter(Mandatory)][string[]]$Args)
+  param([Parameter(Mandatory)][string[]]$AdbArgs)
   $adb = Get-AdbPath
   if (-not $adb) { throw "adb nao encontrado. Rode Status para ver como instalar/ativar." }
-  & $adb @Args
+  & $adb @AdbArgs
+  return $LASTEXITCODE
 }
 
 function Get-AdbState {
@@ -113,24 +117,23 @@ Backup-Android.ps1  —  ferramenta unica
 
 USO RAPIDO
   .\Backup-Android.ps1 Status
-  .\Backup-Android.ps1 Backup -DeviceMatch "S23 FE" -DeviceName "Galaxy S23 FE SM-S711B DS" -DryRun
-  .\Backup-Android.ps1 Backup -DeviceMatch "S23 FE" -DeviceName "Galaxy S23 FE SM-S711B DS"
+  .\Backup-Android.ps1 Backup -DeviceName "Galaxy S23 FE SM-S711B DS" -DryRun
+  .\Backup-Android.ps1 Backup -DeviceName "Galaxy S23 FE SM-S711B DS"
+  .\Backup-Android.ps1 Backup -Transport Mtp -DeviceMatch "S23 FE" -DeviceName "Galaxy S23 FE SM-S711B DS"
   .\Backup-Android.ps1 Classify -DeviceName "Galaxy S23 FE SM-S711B DS"
   .\Backup-Android.ps1 CleanupWhatsAppDb -DeviceName "Galaxy S23 FE SM-S711B DS" -AlsoPhone
 
-CONEXAO RECOMENDADA (ADB)
-  1. No celular: Configuracoes -> Sobre -> toque 7x em Numero da compilacao
-  2. Opcoes do desenvolvedor -> Depuracao USB = LIGADA
-  3. Conecte o USB e aceite "Permitir depuracao USB"
-  4. Confirme: .\Backup-Android.ps1 Status   (deve mostrar device 'device')
-
-MTP (sem depuracao) ainda copia, mas exclusoes no telefone falham/travam com dialogo.
+TRANSPORT (-Transport)
+  Auto  = ADB se disponivel, senao MTP (padrao)
+  Adb   = forcar ADB (Depuracao USB)
+  Mtp   = forcar MTP (Este Computador\Telefone) — exige -DeviceMatch
+  Disk  = pasta/letra local — exige -Source
 
 ARQUIVOS
   Backup-Android.ps1     <- use este
-  backup-rules.json      <- politica (edite se quiser)
-  Backup-Rules.ps1       <- funcoes internas
-  tools\platform-tools\  <- adb
+  backup-rules.json      <- politica
+  Backup-Rules.ps1       <- funcoes
+  lib\Backup-FromAdb.ps1 / Backup-FromMtp.ps1 / Backup-FromDisk.ps1
 "@ | Write-Host
 }
 
@@ -148,6 +151,11 @@ function Invoke-Status {
     }
     else {
       $devs | ForEach-Object { Write-Host ("ADB device: {0}  [{1}]" -f $_.Serial, $_.State) }
+      try {
+        $model = (& $adb.Path shell getprop ro.product.model 2>$null | Out-String).Trim()
+        $manuf = (& $adb.Path shell getprop ro.product.manufacturer 2>$null | Out-String).Trim()
+        if ($model) { Write-Host "Telefone ADB: $manuf $model" }
+      } catch { }
     }
   }
   else {
@@ -256,12 +264,12 @@ function Invoke-CleanupWhatsAppDb {
     )
     $remoteDir = $null
     foreach ($c in $candidates) {
-      $out = @(Invoke-Adb -Args @("shell", "ls", $c) 2>$null)
-      if ($LASTEXITCODE -eq 0 -and ($out -join "`n") -match "msgstore") { $remoteDir = $c; break }
+      $out = & (Get-AdbPath) shell ls $c 2>$null
+      if (($out -join "`n") -match "msgstore") { $remoteDir = $c; break }
     }
     if (-not $remoteDir) { throw "Nao achei pasta Databases no telefone via ADB." }
 
-    $listing = @(Invoke-Adb -Args @("shell", "ls", "-1", $remoteDir))
+    $listing = & (Get-AdbPath) shell ls -1 $remoteDir 2>$null
     $remoteFiles = @($listing | Where-Object { $_ -and $_.Trim() -ne "" } | ForEach-Object { $_.Trim() })
     Write-Host "No telefone ($remoteDir):"
     $remoteFiles | ForEach-Object { Write-Host "  $_" }
@@ -274,16 +282,17 @@ function Invoke-CleanupWhatsAppDb {
       if ($rf -eq $phoneKeep) { continue }
       Write-Host "  DEL phone   $rf"
       if (-not $DryRun) {
-        Invoke-Adb -Args @("shell", "rm", "-f", "$remoteDir/$rf") | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-          # retry quoted
-          Invoke-Adb -Args @("shell", "rm", "-f", "`"$remoteDir/$rf`"") | Out-Null
-        }
+        & (Get-AdbPath) shell rm -f "$remoteDir/$rf" | Out-Null
       }
       $report.deletedPhone += $rf
     }
-    Write-Host "Telefone apos limpeza:"
-    Invoke-Adb -Args @("shell", "ls", "-lh", $remoteDir)
+    if (-not $DryRun) {
+      Write-Host "Telefone apos limpeza:"
+      & (Get-AdbPath) shell "ls -lh '$remoteDir'"
+    }
+    else {
+      Write-Host "DryRun: nada foi apagado no telefone." -ForegroundColor Yellow
+    }
   }
   else {
     $report.phoneMode = "manual_required"
@@ -327,8 +336,20 @@ OU ative ADB (recomendado) e rode de novo:
 function Invoke-Backup {
   if (-not $DeviceName) { throw "Informe -DeviceName (nome da pasta destino em $BackupRoot)" }
 
-  # Prefer explicit filesystem Source (letra de unidade / pasta)
-  if ($Source) {
+  $adbState = Get-AdbState
+  $adbReady = @($adbState.Devices | Where-Object { $_.State -eq "device" })
+  $chosen = $Transport
+
+  if ($chosen -eq "Auto") {
+    if ($Source) { $chosen = "Disk" }
+    elseif (@($adbReady).Count -ge 1) { $chosen = "Adb" }
+    else { $chosen = "Mtp" }
+  }
+
+  Write-Host ("Transport escolhido: {0}" -f $chosen) -ForegroundColor Cyan
+
+  if ($chosen -eq "Disk" -or $Source) {
+    if (-not $Source) { throw "Transport Disk exige -Source (caminho local)." }
     $engine = Join-Path $here "lib\Backup-FromDisk.ps1"
     if (-not (Test-Path $engine)) { throw "Motor de disco ausente: $engine" }
     $diskArgs = @{
@@ -343,32 +364,53 @@ function Invoke-Backup {
     return
   }
 
-  # Prefer ADB pull for critical subsets later; for now use MTP script if no Source
-  $adbState = Get-AdbState
-  $ready = @($adbState.Devices | Where-Object { $_.State -eq "device" })
-  if (@($ready).Count -ge 1 -and -not $DeviceMatch) {
-    Write-Host "ADB conectado. Para backup completo inteligente via ADB ainda usamos fluxo MTP/pasta;" -ForegroundColor Yellow
-    Write-Host "voce pode mapear com adb e passar -Source, ou usar -DeviceMatch para MTP." -ForegroundColor Yellow
+  if ($chosen -eq "Adb") {
+    if (@($adbReady).Count -lt 1) {
+      throw "Transport Adb pedido, mas nenhum device ADB em estado 'device'. Rode Status ou use -Transport Mtp."
+    }
+    $engine = Join-Path $here "lib\Backup-FromAdb.ps1"
+    if (-not (Test-Path $engine)) { throw "Motor ADB ausente: $engine" }
+    $adbArgs = @{
+      DeviceName = $DeviceName
+      BackupRoot = $BackupRoot
+    }
+    if ($adbState.Path) { $adbArgs.AdbPath = $adbState.Path }
+    if ($DryRun) { $adbArgs.DryRun = $true }
+    if ($IncludeRebaixavel) { $adbArgs.IncludeRebaixavel = $true }
+    if ($IncludeVerificar) { $adbArgs.IncludeVerificar = $true }
+    if ($IncludeApk) { $adbArgs.IncludeApk = $true }
+    if ($OnlyPaths) { $adbArgs.OnlyPaths = $OnlyPaths }
+    & $engine @adbArgs
+    return
   }
 
-  if (-not $DeviceMatch) {
-    throw "Sem -Source. Informe -DeviceMatch para MTP (ex.: 'S23 FE') ou -Source com caminho/ADB-mounted path."
+  if ($chosen -eq "Mtp") {
+    if (-not $DeviceMatch) {
+      # try derive from DeviceName
+      if ($DeviceName -match 'S23') { $DeviceMatch = "S23 FE" }
+      elseif ($DeviceName -match 'S21') { $DeviceMatch = "S21" }
+      elseif ($DeviceName -match 'S20') { $DeviceMatch = "S20" }
+      else { throw "Transport Mtp exige -DeviceMatch (nome em Este Computador), ex.: 'S23 FE'." }
+      Write-Host "DeviceMatch inferido: $DeviceMatch" -ForegroundColor Yellow
+    }
+    $mtpScript = Join-Path $here "Backup-FromMtp.ps1"
+    if (-not (Test-Path $mtpScript)) { throw "Backup-FromMtp.ps1 nao encontrado." }
+    $splat = @{
+      DeviceMatch = $DeviceMatch
+      DeviceName  = $DeviceName
+      BackupRoot  = $BackupRoot
+      StorageName = $StorageName
+      DryRun      = $DryRun
+      IncludeRebaixavel = $IncludeRebaixavel
+      IncludeVerificar  = $IncludeVerificar
+      IncludeApk        = $IncludeApk
+    }
+    if ($OnlyPaths) { $splat.OnlyPaths = $OnlyPaths }
+    & $mtpScript @splat
+    return
   }
 
-  $mtpScript = Join-Path $here "Backup-FromMtp.ps1"
-  if (-not (Test-Path $mtpScript)) { throw "Backup-FromMtp.ps1 nao encontrado (ainda usado como motor MTP)." }
-  $splat = @{
-    DeviceMatch = $DeviceMatch
-    DeviceName  = $DeviceName
-    BackupRoot  = $BackupRoot
-    StorageName = $StorageName
-    DryRun      = $DryRun
-    IncludeRebaixavel = $IncludeRebaixavel
-    IncludeVerificar  = $IncludeVerificar
-    IncludeApk        = $IncludeApk
-  }
-  if ($OnlyPaths) { $splat.OnlyPaths = $OnlyPaths }
-  & $mtpScript @splat
+  throw "Transport desconhecido: $chosen"
 }
 
 switch ($Mode) {

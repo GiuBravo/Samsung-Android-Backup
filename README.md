@@ -10,35 +10,44 @@ No PC (PowerShell), a partir desta pasta (ou de `E:\Samsung` se mantiver uma có
 
 ```powershell
 .\Backup-Android.ps1 Status
-.\Backup-Android.ps1 Backup -DeviceMatch "S23 FE" -DeviceName "Galaxy S23 FE SM-S711B DS" -DryRun
-.\Backup-Android.ps1 Backup -DeviceMatch "S23 FE" -DeviceName "Galaxy S23 FE SM-S711B DS"
+.\Backup-Android.ps1 Backup -DeviceName "Galaxy S23 FE SM-S711B DS" -DryRun
+.\Backup-Android.ps1 Backup -DeviceName "Galaxy S23 FE SM-S711B DS"
+.\Backup-Android.ps1 Backup -Transport Mtp -DeviceMatch "S23 FE" -DeviceName "Galaxy S23 FE SM-S711B DS"
 .\Backup-Android.ps1 Classify -DeviceName "Galaxy S23 FE SM-S711B DS"
 .\Backup-Android.ps1 CleanupWhatsAppDb -DeviceName "Galaxy S23 FE SM-S711B DS" -AlsoPhone
 ```
 
-`BackupRoot` padrão: `E:\Samsung` (pasta onde ficam as pastas por dispositivo).
+`BackupRoot` padrão: `E:\Samsung`.
+
+## Transportes (`-Transport`)
+
+| Valor | Quando usar |
+|-------|-------------|
+| `Auto` (padrão) | ADB se conectado; senão MTP |
+| `Adb` | Forçar Depuração USB |
+| `Mtp` | Forçar Explorer/MTP (`-DeviceMatch` obrigatório) |
+| `Disk` | Pasta/letra local (`-Source`) |
 
 ## Conexão recomendada: ADB
 
-MTP funciona para copiar, mas é frágil para apagar arquivos no telefone.
-
 1. Ative **Opções do desenvolvedor** (7 toques em “Número da compilação”).
-2. Ligue **Depuração USB**.
-3. Aceite a autorização no celular.
-4. Coloque o `adb` em `tools\platform-tools\` (Android platform-tools) ou no PATH.
-5. Confirme com `.\Backup-Android.ps1 Status`.
+2. Ligue **Depuração USB** e autorize o PC.
+3. Coloque o `adb` em `E:\Samsung\tools\platform-tools\` (ou PATH).
+4. Confirme: `.\Backup-Android.ps1 Status` → `device` + modelo.
+
+MTP continua disponível para copiar sem depuracão; exclusões no telefone via MTP são instáveis.
 
 ## Arquivos
 
 | Arquivo | Função |
 |---------|--------|
-| `Backup-Android.ps1` | **Entrada única** (Status / Backup / Classify / CleanupWhatsAppDb) |
-| `backup-rules.json` | Política: descartável / rebaixável / importante / crítico |
-| `Backup-Rules.ps1` | Funções de classificação |
+| `Backup-Android.ps1` | **Entrada única** |
+| `backup-rules.json` | Política |
+| `Backup-Rules.ps1` | Classificação |
+| `lib\Backup-FromAdb.ps1` | Motor ADB (`adb pull`) |
 | `Backup-FromMtp.ps1` | Motor MTP |
-| `lib\Backup-FromDisk.ps1` | Motor robocopy (letra de unidade / pasta) |
-| `Classify-AndroidBackup.ps1` | Classificador (legado / usado pelo modo Classify) |
-| `Backup-AndroidDevice.ps1` | Atalho legado para backup em disco |
+| `lib\Backup-FromDisk.ps1` | Motor robocopy |
+| `Classify-AndroidBackup.ps1` / `Backup-AndroidDevice.ps1` | Legado / auxiliares |
 
 ## Política (resumo)
 
