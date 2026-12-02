@@ -1,0 +1,199 @@
+﻿<#
+.SYNOPSIS
+  Sincroniza conteudo importante/critico entre dois HDs de backup (ex.: E:\Samsung -> F:\Samsung).
+
+.DESCRIPTION
+  Usa robocopy /E /XO (copia o que falta ou e mais novo). NAO espelha (/MIR) — nada e apagado no destino.
+  Copia so pastas de usuario e midia (DCIM, WhatsApp, Telegram files, etc.).
+  Nao copia OBB, caches, Trash nem pacotes rebaixaveis de Android/data.
+
+.EXAMPLE
+  .\lib\Sync-AndroidBackup.ps1 -SourceRoot "E:\Samsung" -DestRoot "F:\Samsung" -DryRun
+  .\lib\Sync-AndroidBackup.ps1 -SourceRoot "E:\Samsung" -DestRoot "F:\Samsung"
+#>
+[CmdletBinding()]
+param(
+  [Parameter(Mandatory)][string]$SourceRoot,
+  [Parameter(Mandatory)][string]$DestRoot,
+  [string]$Device,
+  [switch]$DryRun,
+  [string]$OutReport
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $repoRoot "Backup-Rules.ps1")
+. (Join-Path $PSScriptRoot "Progress.ps1")
+
+if (-not (Test-Path -LiteralPath $SourceRoot)) { throw "SourceRoot inexistente: $SourceRoot" }
+if (-not (Test-Path -LiteralPath $DestRoot)) {
+  New-Item -ItemType Directory -Force -Path $DestRoot | Out-Null
+}
+
+$aliases = @{
+  "Galaxy S20+ SM-G985F (Helen)" = @("Galaxy S20+ SM-G985F")
+  "Galaxy S20+ SM-G985F"         = @("Galaxy S20+ SM-G985F (Helen)")
+}
+
+$skipDirNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+@("backup-reports", "tools", "lib", "legacy", ".git") | ForEach-Object { [void]$skipDirNames.Add($_) }
+
+$topLevelCopy = @(
+  "DCIM", "Documents", "Pictures", "Recordings", "Music", "Movies", "Download",
+  "Books", "Audiobooks", "Alarms", "Notifications", "Ringtones", "Podcasts", "WhatsApp"
+)
+
+# Relativos sob o device root
+$androidCopy = @(
+  "Android\media",
+  "Android\data\org.telegram.messenger\files",
+  "Android\data\com.whatsapp"
+)
+
+function Resolve-DestDeviceFolder {
+  param([string]$SourceName)
+  $exact = Join-Path $DestRoot $SourceName
+  if (Test-Path -LiteralPath $exact) { return $exact }
+  if ($aliases.ContainsKey($SourceName)) {
+    foreach ($a in $aliases[$SourceName]) {
+      $p = Join-Path $DestRoot $a
+      if (Test-Path -LiteralPath $p) { return $p }
+    }
+    # prefer canonical source name on dest
+  }
+  return $exact
+}
+
+$devices = if ($Device) {
+  @(Get-Item -LiteralPath (Join-Path $SourceRoot $Device))
+}
+else {
+  @(Get-ChildItem -LiteralPath $SourceRoot -Directory -Force -EA SilentlyContinue | Where-Object {
+      -not $skipDirNames.Contains($_.Name) -and
+      $_.Name -notlike "backup-*" -and
+      $_.Name -notmatch '\.(ps1|json)$'
+    })
+}
+
+Write-Host ("Sync — {0}" -f $(if ($DryRun) { "DryRun" } else { "EXECUTE" })) -ForegroundColor Cyan
+Write-Host ("De:  {0}" -f $SourceRoot)
+Write-Host ("Para:{0}" -f $DestRoot)
+Write-Host ("Dispositivos fonte: {0}" -f $devices.Count)
+
+$results = [System.Collections.Generic.List[object]]::new()
+$devIdx = 0
+
+foreach ($dev in $devices) {
+  $devIdx++
+  $destDev = Resolve-DestDeviceFolder -SourceName $dev.Name
+  Write-Step -Index $devIdx -Total $devices.Count -Message ("{0} -> {1}" -f $dev.Name, (Split-Path $destDev -Leaf)) -Activity "Sync devices"
+
+  if (-not (Test-Path -LiteralPath $destDev)) {
+    if ($DryRun) {
+      Write-Host ("  [DryRun] criaria pasta destino: {0}" -f $destDev) -ForegroundColor Yellow
+    }
+    else {
+      New-Item -ItemType Directory -Force -Path $destDev | Out-Null
+    }
+  }
+
+  $jobs = [System.Collections.Generic.List[object]]::new()
+
+  foreach ($top in $topLevelCopy) {
+    $src = Join-Path $dev.FullName $top
+    if (-not (Test-Path -LiteralPath $src)) { continue }
+    $jobs.Add([PSCustomObject]@{ Rel = $top; Src = $src; Dst = (Join-Path $destDev $top) }) | Out-Null
+  }
+
+  foreach ($rel in $androidCopy) {
+    $src = Join-Path $dev.FullName $rel
+    if (-not (Test-Path -LiteralPath $src)) { continue }
+    $jobs.Add([PSCustomObject]@{ Rel = $rel; Src = $src; Dst = (Join-Path $destDev $rel) }) | Out-Null
+  }
+
+  # Outros top-level desconhecidos: copiar (politica importante), exceto Android/tools-ish
+  Get-ChildItem -LiteralPath $dev.FullName -Directory -Force -EA SilentlyContinue | ForEach-Object {
+    if ($_.Name -eq "Android") { return }
+    if ($topLevelCopy -contains $_.Name) { return }
+    if ($_.Name -match '^\.') { return }
+    $jobs.Add([PSCustomObject]@{ Rel = $_.Name; Src = $_.FullName; Dst = (Join-Path $destDev $_.Name) }) | Out-Null
+  }
+
+  $j = 0
+  foreach ($job in $jobs) {
+    $j++
+    Write-Heartbeat -Activity "Sync" -Status ("[{0}/{1}] {2}\{3}" -f $devIdx, $devices.Count, $dev.Name, $job.Rel) `
+      -PercentComplete ([int]((($devIdx - 1) * 100.0 + ($j * 100.0 / [math]::Max(1, $jobs.Count))) / $devices.Count))
+
+    $dstParent = Split-Path -Parent $job.Dst
+    if (-not $DryRun -and -not (Test-Path -LiteralPath $dstParent)) {
+      New-Item -ItemType Directory -Force -Path $dstParent | Out-Null
+    }
+
+    # /XO = exclui se destino e mais novo ou mesma data; sem /MIR
+    # /XD = nao entra em lixo regeneravel
+    $robArgs = @(
+      $job.Src, $job.Dst, "/E", "/XO", "/FFT", "/R:1", "/W:1", "/NFL", "/NDL", "/NP", "/NJH", "/NJS",
+      "/XD", ".Trash", ".thumbnails", "cache", "lost+found", "code_cache"
+    )
+    if ($DryRun) { $robArgs += "/L" }
+
+    $output = & robocopy @robArgs 2>&1
+    $code = $LASTEXITCODE
+    # robocopy bits: 1=copied, 2=extras on dest, 4=mismatch, 8+=error
+    # Bit 2 sozinho = F: tem arquivos a mais (ok; nao usamos /MIR)
+    $ok = ($code -lt 8)
+    $copied = ($code -band 1) -ne 0 -or ($code -band 4) -ne 0
+    $extrasOnly = $ok -and -not $copied -and (($code -band 2) -ne 0)
+
+    $results.Add([PSCustomObject]@{
+        Device     = $dev.Name
+        DestDevice = Split-Path $destDev -Leaf
+        Rel        = $job.Rel
+        Robocopy   = $code
+        Ok         = $ok
+        HadChanges = $copied
+        ExtrasOnDest = $extrasOnly
+        DryRun     = [bool]$DryRun
+      }) | Out-Null
+
+    $flag = if (-not $ok) { "ERR" } elseif ($copied) { "UPD" } elseif ($extrasOnly) { "EXT" } else { "OK " }
+    $color = if (-not $ok) { "Red" } elseif ($copied) { "Green" } else { "DarkGray" }
+    Write-Host ("  {0} rc={1}  {2}" -f $flag, $code, $job.Rel) -ForegroundColor $color
+  }
+}
+
+Write-StepDone -Activity "Sync devices"
+
+$reportsDir = Join-Path $SourceRoot "backup-reports"
+if (-not (Test-Path -LiteralPath $reportsDir)) {
+  $reportsDir = Join-Path "E:\Samsung" "backup-reports"
+  New-Item -ItemType Directory -Force -Path $reportsDir | Out-Null
+}
+if (-not $OutReport) {
+  $stamp = Get-Date -Format "yyyy-MM-dd-HHmmss"
+  $OutReport = Join-Path $reportsDir ("sync-{0}.json" -f $stamp)
+}
+
+$changed = @($results | Where-Object { $_.HadChanges })
+$failed = @($results | Where-Object { -not $_.Ok })
+
+[PSCustomObject]@{
+  timestamp  = (Get-Date).ToString("o")
+  sourceRoot = $SourceRoot
+  destRoot   = $DestRoot
+  dryRun     = [bool]$DryRun
+  deviceFilter = $Device
+  jobs       = @($results)
+  changedCount = $changed.Count
+  failedCount  = $failed.Count
+} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $OutReport -Encoding UTF8
+
+Write-Host ""
+Write-Host ("Relatorio: {0}" -f $OutReport)
+Write-Host ("Pastas com mudanca: {0}  |  erros: {1}" -f $changed.Count, $failed.Count) -ForegroundColor $(if ($failed.Count) { "Yellow" } else { "Green" })
+if ($DryRun) {
+  Write-Host "DryRun: nada foi gravado. Rode sem -DryRun para sincronizar." -ForegroundColor Yellow
+}

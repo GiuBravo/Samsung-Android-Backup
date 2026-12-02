@@ -22,3 +22,24 @@ function Write-Phase {
   Write-Host ""
   Write-Host ("==> {0}" -f $Title) -ForegroundColor Yellow
 }
+
+function Write-Heartbeat {
+  param(
+    [string]$Activity = "Backup Android",
+    [string]$Status = "trabalhando...",
+    [int]$PercentComplete = -1
+  )
+  if ($PercentComplete -ge 0) {
+    Write-Progress -Activity $Activity -Status $Status -PercentComplete ([math]::Min(100, $PercentComplete))
+  }
+  else {
+    Write-Progress -Activity $Activity -Status $Status
+  }
+}
+
+function Format-Elapsed([TimeSpan]$Elapsed) {
+  if ($Elapsed.TotalHours -ge 1) {
+    return ("{0:hh\:mm\:ss}" -f $Elapsed)
+  }
+  return ("{0:mm\:ss}" -f $Elapsed)
+}

@@ -17,16 +17,8 @@
   uma pasta temporaria ou use driver que monte como unidade.
 
 .EXAMPLE
-  # Simulacao (nao copia)
-  .\Backup-AndroidDevice.ps1 -Source "F:\" -DeviceName "Galaxy S24" -DryRun
-
-.EXAMPLE
-  # Backup real
-  .\Backup-AndroidDevice.ps1 -Source "F:\" -DeviceName "Galaxy S23 FE SM-S711B DS"
-
-.EXAMPLE
-  # Incluir pastas desconhecidas de Android/data e snapshot do critico
-  .\Backup-AndroidDevice.ps1 -Source "D:\PhoneTemp" -DeviceName "Tablet XYZ" -IncludeVerificar -SnapshotCritical
+  # Preferivel via entrypoint:
+  # .\Backup-Android.ps1 Backup -Transport Disk -Source "F:\" -DeviceName "Galaxy S24" -DryRun
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
@@ -60,8 +52,9 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
-. (Join-Path $here "Backup-Rules.ps1")
+$repoRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $repoRoot "Backup-Rules.ps1")
+. (Join-Path $PSScriptRoot "Progress.ps1")
 
 if (-not $RulesPath) { $RulesPath = Join-Path $BackupRoot "backup-rules.json" }
 $rules = Import-AndroidBackupRules -RulesPath $RulesPath
@@ -233,19 +226,27 @@ Get-ChildItem -LiteralPath $Source -Force -ErrorAction Stop | ForEach-Object {
   }
 }
 
-Write-Host "Dispositivo : $safeName"
-Write-Host "Fonte       : $Source"
-Write-Host "Destino     : $destRoot"
-Write-Host "Regras      : v$($rules.version) ($RulesPath)"
-Write-Host "Itens       : $($work.Count)"
+Write-Host "Transport  : Disk" -ForegroundColor Cyan
+Write-Host "Dispositivo: $safeName"
+Write-Host "Fonte      : $Source"
+Write-Host "Destino    : $destRoot"
+Write-Host "Regras     : v$($rules.version) ($RulesPath)"
+Write-Host "Itens      : $($work.Count)"
 Write-Host ""
 
-foreach ($item in ($work | Sort-Object Rel)) {
+$workSorted = @($work | Sort-Object Rel)
+$workTotal = $workSorted.Count
+$workIdx = 0
+Write-Phase ("Processando {0} itens" -f $workTotal)
+
+foreach ($item in $workSorted) {
+  $workIdx++
   $rel = $item.Rel
   $full = $item.Full
   $pkg = $item.Package
   $isFile = $false
   if ($item.PSObject.Properties.Name -contains "IsFile") { $isFile = [bool]$item.IsFile }
+  Write-Step -Index $workIdx -Total $workTotal -Message $rel -Activity "Backup (Disk)"
 
   $class = if ($isFile) {
     "importante"
@@ -350,6 +351,8 @@ foreach ($item in ($work | Sort-Object Rel)) {
     Write-Host ("[{0,-11}] {1,8} MB  {2}" -f "copied", $mb, $rel) -ForegroundColor Green
   }
 }
+
+Write-StepDone -Activity "Backup (Disk)"
 
 # --- Write report ---
 $reportPath = Join-Path $reportsDir "backup-$safeName-$stamp.json"

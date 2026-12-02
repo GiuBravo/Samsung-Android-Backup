@@ -1,9 +1,9 @@
-# Samsung Android Backup Tools
+﻿# Samsung Android Backup Tools
 
 **Use apenas:** `Backup-Android.ps1`  
-Os demais arquivos são motores internos (`lib\`, `Backup-FromMtp.ps1`) ou legado.
+Os demais arquivos em `lib\` são motores internos.
 
-Backups dos aparelhos ficam em `E:\Samsung\...`. Este repositório versiona **só os scripts**.
+Backups dos aparelhos ficam em `E:\Samsung\...` (e cópias em HDs externos, ex. `F:\Samsung`). Este repositório versiona **só os scripts**.
 
 ## Comece por aqui
 
@@ -12,7 +12,7 @@ cd E:\Github\GiuBravo\Samsung-Android-Backup   # ou E:\Samsung
 .\Backup-Android.ps1
 ```
 
-Isso mostra conexão (ADB/MTP) e um **checklist do que falta**, com os próximos comandos.
+Isso mostra conexão (ADB/MTP), checklist do que falta, relatórios recentes e os próximos comandos.
 
 ## Comandos do dia a dia
 
@@ -20,10 +20,19 @@ Isso mostra conexão (ADB/MTP) e um **checklist do que falta**, com os próximos
 # Ver status / o que falta
 .\Backup-Android.ps1
 
-# Simular o que ainda falta copiar
-.\Backup-Android.ps1 Backup -DeviceName "Galaxy S23 FE SM-S711B DS" -DryRun
+# Limpar HD externo (cache/jogos/OBB) — lista, depois apaga
+.\Backup-Android.ps1 Cleanup -BackupRoot "F:\Samsung" -IncludeRebaixavel
+.\Backup-Android.ps1 Cleanup -BackupRoot "F:\Samsung" -IncludeRebaixavel -Execute -Fast
 
-# Copiar o que falta (Auto = ADB se disponível, senão MTP)
+# Sincronizar o que falta entre HDs (sem apagar no destino)
+.\Backup-Android.ps1 Sync -BackupRoot "E:\Samsung" -SyncTo "F:\Samsung" -DryRun
+.\Backup-Android.ps1 Sync -BackupRoot "E:\Samsung" -SyncTo "F:\Samsung"
+
+# Classificar pastas Android já no HD
+.\Backup-Android.ps1 Classify -DeviceName "Galaxy S23 FE SM-S711B DS"
+
+# Simular / copiar o que falta do telefone
+.\Backup-Android.ps1 Backup -DeviceName "Galaxy S23 FE SM-S711B DS" -DryRun
 .\Backup-Android.ps1 Backup -DeviceName "Galaxy S23 FE SM-S711B DS"
 
 # Forçar MTP
@@ -33,7 +42,7 @@ Isso mostra conexão (ADB/MTP) e um **checklist do que falta**, com os próximos
 .\Backup-Android.ps1 CleanupWhatsAppDb -DeviceName "Galaxy S23 FE SM-S711B DS" -AlsoPhone
 ```
 
-Durante Backup você verá fases (`1/3`, `2/3`, `3/3`) e progresso `[3/40] (7%) ...`.
+Durante Backup/Cleanup/Sync você verá progresso `[3/40] (7%) ...`.
 
 ## Transportes
 
@@ -55,6 +64,6 @@ Durante Backup você verá fases (`1/3`, `2/3`, `3/3`) e progresso `[3/40] (7%) 
 | Arquivo | Papel |
 |---------|--------|
 | **Backup-Android.ps1** | Único comando que você precisa |
-| `backup-rules.json` | Política de o que copiar/pular |
-| `Backup-Rules.ps1` / `lib\*` / `Backup-FromMtp.ps1` | Motores internos |
+| `backup-rules.json` | Política de o que copiar/pular/apagar |
+| `Backup-Rules.ps1` / `lib\*` | Motores internos |
 | `legacy\` | Scripts antigos (não use) |

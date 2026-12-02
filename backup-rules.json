@@ -1,7 +1,27 @@
 {
-  "version": 2,
-  "updated": "2026-12-01",
-  "description": "Politica compartilhada de backup Android em E:\\Samsung. Classifica pastas para scripts e revisoes manuais.",
+  "version": 3,
+  "updated": "2026-12-02",
+  "description": "Politica compartilhada de backup Android (multi-HD). Classifica pastas para scripts e revisoes manuais.",
+  "cleanupForcePackages": [
+    "com.falcon.p.ace.merge.hugy.wugy.chapter2",
+    "com.draw.to.pee.bo",
+    "com.matchingham.judgementday",
+    "com.cdtgames.TicTacToe",
+    "com.alphabet.merge.monster",
+    "com.glx.hunt.n.seek",
+    "com.bravestars.star.guys.fall.together",
+    "com.apero.craftguys.herocraft.stumblerace",
+    "com.hiddenvariable.bagit.lite",
+    "com.craftgames.plntcrft",
+    "com.camouflage.win.pan",
+    "com.FeoFun.TrainRush",
+    "com.huggy.story.hf",
+    "com.cleverturtle.brickbuilder",
+    "com.bros.memetroll",
+    "com.abi.craft.master.survival.battle",
+    "com.jura.ball.racing.master",
+    "com.onegame.pullhimup"
+  ],
   "classes": {
     "descartavel": {
       "behavior": "never_copy",

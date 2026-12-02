@@ -3,12 +3,14 @@
   Ferramenta unica de backup Android para E:\Samsung.
 
 .DESCRIPTION
-  Une classificacao, backup (disco/MTP/ADB) e limpeza de Databases do WhatsApp.
+  Une classificacao, limpeza de backup no HD, backup (disco/MTP/ADB) e limpeza de Databases do WhatsApp.
 
   MODOS:
-    Status              - Detecta telefone (MTP/ADB) e resume pastas de backup
+    Status              - Detecta telefone (MTP/ADB) e checklist do que falta
     Classify            - Classifica pastas ja no HD segundo backup-rules.json
-    Backup              - Copia do aparelho para E:\Samsung\<DeviceName>
+    Cleanup             - Lista/apaga pastas descartaveis (e opcionalmente rebaixaveis) no HD
+    Sync                - Copia o que falta entre HDs (robocopy /XO, sem espelhar)
+    Backup              - Copia do aparelho para <BackupRoot>\<DeviceName>
     CleanupWhatsAppDb   - Mantem so msgstore.db.crypt14 (backup e/ou telefone)
 
   CONEXAO (do melhor para o pior):
@@ -19,6 +21,10 @@
 .EXAMPLE
   .\Backup-Android.ps1 Status
   .\Backup-Android.ps1 Classify -DeviceName "Galaxy S23 FE SM-S711B DS"
+  .\Backup-Android.ps1 Cleanup -DeviceName "Galaxy S23 FE SM-S711B DS"
+  .\Backup-Android.ps1 Cleanup -BackupRoot "F:\Samsung" -IncludeRebaixavel -Execute -Fast
+  .\Backup-Android.ps1 Sync -BackupRoot "E:\Samsung" -SyncTo "F:\Samsung" -DryRun
+  .\Backup-Android.ps1 Sync -BackupRoot "E:\Samsung" -SyncTo "F:\Samsung"
   .\Backup-Android.ps1 Backup -DeviceMatch "S23 FE" -DeviceName "Galaxy S23 FE SM-S711B DS" -DryRun
   .\Backup-Android.ps1 Backup -DeviceMatch "S23 FE" -DeviceName "Galaxy S23 FE SM-S711B DS"
   .\Backup-Android.ps1 CleanupWhatsAppDb -DeviceName "Galaxy S23 FE SM-S711B DS" -AlsoPhone
@@ -27,10 +33,11 @@
 [CmdletBinding()]
 param(
   [Parameter(Position = 0)]
-  [ValidateSet("Status", "Classify", "Backup", "CleanupWhatsAppDb", "Help")]
+  [ValidateSet("Status", "Classify", "Cleanup", "Sync", "Backup", "CleanupWhatsAppDb", "Help")]
   [string]$Mode = "Status",
 
   [string]$BackupRoot = "E:\Samsung",
+  [string]$SyncTo,
   [string]$DeviceName,
   [string]$DeviceMatch,
   [string]$Source,
@@ -42,6 +49,8 @@ param(
   [string]$Transport = "Auto",
 
   [switch]$DryRun,
+  [switch]$Execute,
+  [switch]$Fast,
   [switch]$AlsoPhone,
   [switch]$IncludeRebaixavel,
   [switch]$IncludeVerificar,
@@ -56,7 +65,10 @@ $ErrorActionPreference = "Stop"
 $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 . (Join-Path $here "Backup-Rules.ps1")
 
-$rulesPath = Join-Path $BackupRoot "backup-rules.json"
+$rulesPath = Join-Path $here "backup-rules.json"
+if (-not (Test-Path -LiteralPath $rulesPath)) {
+  $rulesPath = Join-Path $BackupRoot "backup-rules.json"
+}
 $reportsDir = Join-Path $BackupRoot "backup-reports"
 $adbCandidates = @(
   (Join-Path $BackupRoot "tools\platform-tools\adb.exe"),
@@ -123,8 +135,20 @@ COMANDOS
   .\Backup-Android.ps1
       -> Status + checklist do que falta
 
+  .\Backup-Android.ps1 Classify -DeviceName "Galaxy S23 FE SM-S711B DS"
+      -> Classifica pastas Android no HD (descartavel/rebaixavel/...)
+
+  .\Backup-Android.ps1 Cleanup -BackupRoot "F:\Samsung" -IncludeRebaixavel
+      -> Lista o que pode apagar no HD. Use -Execute -Fast para apagar.
+
+  .\Backup-Android.ps1 Sync -BackupRoot "E:\Samsung" -SyncTo "F:\Samsung" -DryRun
+      -> Mostra o que falta copiar entre HDs (sem gravar)
+
+  .\Backup-Android.ps1 Sync -BackupRoot "E:\Samsung" -SyncTo "F:\Samsung"
+      -> Copia midia/importante que falta no HD destino
+
   .\Backup-Android.ps1 Backup -DeviceName "Galaxy S23 FE SM-S711B DS" -DryRun
-      -> Simula o que ainda falta copiar (nao grava)
+      -> Simula o que ainda falta copiar do telefone (nao grava)
 
   .\Backup-Android.ps1 Backup -DeviceName "Galaxy S23 FE SM-S711B DS"
       -> Copia o que falta (ADB se ligado; senao MTP)
@@ -249,6 +273,8 @@ function Invoke-Status {
     $next += ".\Backup-Android.ps1 CleanupWhatsAppDb -DeviceName `"$dev`" -AlsoPhone"
   }
   if ($dev -and $backupFolderOk) {
+    $next += ".\Backup-Android.ps1 Classify -DeviceName `"$dev`""
+    $next += ".\Backup-Android.ps1 Cleanup -DeviceName `"$dev`""
     $next += ".\Backup-Android.ps1 Backup -DeviceName `"$dev`" -DryRun"
     $next += ".\Backup-Android.ps1 Backup -DeviceName `"$dev`""
   }
@@ -267,23 +293,75 @@ function Invoke-Status {
     }
   }
 
+  Write-Host "`nRelatorios recentes" -ForegroundColor White
+  if (Test-Path -LiteralPath $reportsDir) {
+    $recent = @(Get-ChildItem -LiteralPath $reportsDir -File -Filter "*.json" -EA SilentlyContinue |
+      Sort-Object LastWriteTime -Descending | Select-Object -First 5)
+    if ($recent.Count -eq 0) {
+      Write-Host "  (nenhum ainda)" -ForegroundColor DarkGray
+    }
+    else {
+      foreach ($r in $recent) {
+        Write-Host ("  {0:yyyy-MM-dd HH:mm}  {1}" -f $r.LastWriteTime, $r.Name) -ForegroundColor DarkGray
+      }
+    }
+  }
+  else {
+    Write-Host "  (pasta backup-reports ainda nao existe)" -ForegroundColor DarkGray
+  }
+
   Write-Host "`nAjuda: .\Backup-Android.ps1 Help" -ForegroundColor DarkGray
 }
 
 function Invoke-Classify {
-  if (-not $DeviceName) { throw "Informe -DeviceName (pasta em $BackupRoot)" }
-  $rules = Import-AndroidBackupRules -RulesPath $rulesPath
-  $devPath = Join-Path $BackupRoot (New-SafeDeviceFolderName $DeviceName)
-  if (-not (Test-Path -LiteralPath $devPath)) { throw "Pasta nao encontrada: $devPath" }
-
-  # Reuse classifier logic via calling existing script if present, else inline light version
-  $legacy = Join-Path $here "legacy\Classify-AndroidBackup.ps1"
-  if (-not (Test-Path $legacy)) { $legacy = Join-Path $here "Classify-AndroidBackup.ps1" }
-  if (Test-Path $legacy) {
-    & $legacy -Root $BackupRoot -Device (Split-Path $devPath -Leaf) -MinSizeMB $MinSizeMB
-    return
+  $engine = Join-Path $here "lib\Classify-AndroidBackup.ps1"
+  if (-not (Test-Path -LiteralPath $engine)) { throw "Classificador ausente: $engine" }
+  $clsArgs = @{ Root = $BackupRoot; MinSizeMB = $MinSizeMB }
+  if ($DeviceName) {
+    $safe = New-SafeDeviceFolderName $DeviceName
+    $devPath = Join-Path $BackupRoot $safe
+    if (-not (Test-Path -LiteralPath $devPath)) { throw "Pasta nao encontrada: $devPath" }
+    $clsArgs.Device = $safe
   }
-  throw "Classificador nao encontrado em legacy\Classify-AndroidBackup.ps1"
+  & $engine @clsArgs
+}
+
+function Invoke-Cleanup {
+  $engine = Join-Path $here "lib\Cleanup-AndroidBackup.ps1"
+  if (-not (Test-Path -LiteralPath $engine)) { throw "Cleanup ausente: $engine" }
+  $clnArgs = @{
+    Root              = $BackupRoot
+    MinSizeMB         = $MinSizeMB
+    IncludeRebaixavel = $IncludeRebaixavel
+    Execute           = $Execute
+    Fast              = $Fast
+    KeepDbName        = $KeepDbName
+  }
+  if ($DeviceName) {
+    $safe = New-SafeDeviceFolderName $DeviceName
+    $devPath = Join-Path $BackupRoot $safe
+    if (-not (Test-Path -LiteralPath $devPath)) { throw "Pasta nao encontrada: $devPath" }
+    $clnArgs.Device = $safe
+  }
+  & $engine @clnArgs
+}
+
+function Invoke-Sync {
+  if (-not $SyncTo) { throw "Informe -SyncTo (ex.: F:\Samsung)" }
+  $engine = Join-Path $here "lib\Sync-AndroidBackup.ps1"
+  if (-not (Test-Path -LiteralPath $engine)) { throw "Sync ausente: $engine" }
+  $syncArgs = @{
+    SourceRoot = $BackupRoot
+    DestRoot   = $SyncTo
+    DryRun     = $DryRun
+  }
+  if ($DeviceName) {
+    $safe = New-SafeDeviceFolderName $DeviceName
+    $devPath = Join-Path $BackupRoot $safe
+    if (-not (Test-Path -LiteralPath $devPath)) { throw "Pasta fonte nao encontrada: $devPath" }
+    $syncArgs.Device = $safe
+  }
+  & $engine @syncArgs
 }
 
 function Invoke-CleanupWhatsAppDb {
@@ -487,8 +565,8 @@ function Invoke-Backup {
       else { throw "Transport Mtp exige -DeviceMatch (nome em Este Computador), ex.: 'S23 FE'." }
       Write-Host "DeviceMatch inferido: $DeviceMatch" -ForegroundColor Yellow
     }
-    $mtpScript = Join-Path $here "Backup-FromMtp.ps1"
-    if (-not (Test-Path $mtpScript)) { throw "Backup-FromMtp.ps1 nao encontrado." }
+    $mtpScript = Join-Path $here "lib\Backup-FromMtp.ps1"
+    if (-not (Test-Path $mtpScript)) { throw "Motor MTP ausente: $mtpScript" }
     $splat = @{
       DeviceMatch = $DeviceMatch
       DeviceName  = $DeviceName
@@ -511,6 +589,8 @@ switch ($Mode) {
   "Help" { Show-Help }
   "Status" { Invoke-Status }
   "Classify" { Invoke-Classify }
+  "Cleanup" { Invoke-Cleanup }
+  "Sync" { Invoke-Sync }
   "Backup" { Invoke-Backup }
   "CleanupWhatsAppDb" { Invoke-CleanupWhatsAppDb }
 }

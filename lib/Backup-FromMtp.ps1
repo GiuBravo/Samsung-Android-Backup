@@ -1,15 +1,11 @@
-﻿# LEGADO/motor MTP — preferivel: .\Backup-Android.ps1 Backup -DeviceMatch "S23 FE" -DeviceName "..."
-<#
+﻿<#
 .SYNOPSIS
   Backup a partir de telefone conectado via MTP (Este Computador), usando backup-rules.json.
 
 .DESCRIPTION
   O Windows expoe Samsung/Android como MTP, sem letra de unidade — robocopy nao funciona.
   Este script usa Shell.Application para comparar e copiar.
-
-.EXAMPLE
-  .\Backup-FromMtp.ps1 -DeviceMatch "S23 FE" -DeviceName "Galaxy S23 FE SM-S711B DS" -DryRun
-  .\Backup-FromMtp.ps1 -DeviceMatch "S23 FE" -DeviceName "Galaxy S23 FE SM-S711B DS"
+  Preferivel: .\Backup-Android.ps1 Backup -Transport Mtp ...
 #>
 [CmdletBinding()]
 param(
@@ -26,9 +22,9 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
-$here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
-. (Join-Path $here "Backup-Rules.ps1")
-. (Join-Path $here "lib\Progress.ps1")
+$repoRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $repoRoot "Backup-Rules.ps1")
+. (Join-Path $PSScriptRoot "Progress.ps1")
 
 $rules = Import-AndroidBackupRules -RulesPath (Join-Path $BackupRoot "backup-rules.json")
 $safeName = New-SafeDeviceFolderName -Name $DeviceName
@@ -75,10 +71,11 @@ function Get-MtpFolderByRelPath {
 }
 
 function Wait-FileStable {
-  param([string]$Path, [int]$TimeoutSec = 3600)
+  param([string]$Path, [int]$TimeoutSec = 3600, [string]$Label = "")
   $sw = [Diagnostics.Stopwatch]::StartNew()
   $last = -1L
   $stableHits = 0
+  $lastBeat = [Diagnostics.Stopwatch]::StartNew()
   while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
     if (Test-Path -LiteralPath $Path) {
       $len = (Get-Item -LiteralPath $Path -Force).Length
@@ -87,6 +84,12 @@ function Wait-FileStable {
         if ($stableHits -ge 3) { return $true }
       }
       else { $stableHits = 0; $last = $len }
+    }
+    if ($lastBeat.Elapsed.TotalSeconds -ge 5) {
+      $mb = if ($last -gt 0) { "{0:N1} MB" -f ($last / 1MB) } else { "..." }
+      $msg = if ($Label) { $Label } else { Split-Path $Path -Leaf }
+      Write-Heartbeat -Activity "Copiando (MTP)" -Status ("aguardando {0} ({1}, {2})" -f $msg, $mb, (Format-Elapsed $sw.Elapsed))
+      $lastBeat.Restart()
     }
     Start-Sleep -Seconds 2
   }
@@ -104,14 +107,14 @@ function Copy-MtpItemToDisk {
   if ($IsFolder) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     while (-not (Test-Path -LiteralPath $target) -and $sw.Elapsed.TotalSeconds -lt 120) {
+      Write-Heartbeat -Activity "Copiando (MTP)" -Status ("aguardando pasta {0} ({1})" -f $ExpectedName, (Format-Elapsed $sw.Elapsed))
       Start-Sleep -Seconds 1
     }
     if (-not (Test-Path -LiteralPath $target)) { throw "Pasta nao apareceu no destino: $target" }
-    # best-effort wait: folder exists
     Start-Sleep -Seconds 3
     return $target
   }
-  if (-not (Wait-FileStable -Path $target -TimeoutSec 7200)) {
+  if (-not (Wait-FileStable -Path $target -TimeoutSec 7200 -Label $ExpectedName)) {
     throw "Timeout aguardando copia: $target"
   }
   return $target
@@ -131,9 +134,10 @@ function Should-CopyRel([string]$Rel) {
   return $true
 }
 
+Write-Host "Transport : MTP" -ForegroundColor Cyan
 $mtp = Get-MtpDeviceRoot -Match $DeviceMatch -Storage $StorageName
-Write-Host "Telefone : $($mtp.PhoneName)"
-Write-Host "Destino  : $destRoot"
+Write-Host "Telefone  : $($mtp.PhoneName)"
+Write-Host "Destino   : $destRoot"
 Write-Host ""
 
 $log = [System.Collections.Generic.List[object]]::new()
@@ -159,7 +163,6 @@ function Walk-Compare {
     $childRel = if ($Rel) { "$Rel/$name" } else { $name }
     if (-not (Should-CopyRel $childRel)) { continue }
 
-    # skip phone trash
     if ($name -eq '.$Trash$' -or $name -eq '.Trash' -or $name -eq '.thumbnails') {
       $script:skipped++
       $log.Add([PSCustomObject]@{ path = $childRel; action = "skipped"; class = "descartavel"; reason = "trash/thumbnails" }) | Out-Null
@@ -198,12 +201,10 @@ function Walk-Compare {
         Queue-Missing -Rel $childRel -Class $class -Action "copy_file" -MtpItem $it -IsFolder $false -SizeText $sz -ModText $md
       }
       else {
-        # Exists: optional newer check by parsed date
         try {
           $pdt = [datetime]::Parse($md)
           $b = Get-Item -LiteralPath $destItem -Force
           if ($pdt -gt $b.LastWriteTime.AddMinutes(2) -and $b.Length -ge 0) {
-            # If phone reports newer and sizes may differ, re-copy file
             Queue-Missing -Rel $childRel -Class $class -Action "update_file" -MtpItem $it -IsFolder $false -SizeText $sz -ModText $md
           }
         }
@@ -213,28 +214,38 @@ function Walk-Compare {
   }
 }
 
-# Depth strategy: shallow for huge trees, deeper for critical
+Write-Phase "1/3 Listando raiz do telefone (MTP)"
+Write-Heartbeat -Activity "Comparando (MTP)" -Status "listando raiz..." -PercentComplete 5
 Walk-Compare -MtpFolder $mtp.RootFolder -Rel "" -MaxDepth 0
-# Important trees deeper
-foreach ($pair in @(
-    @{ Rel = "DCIM"; Depth = 2 },
-    @{ Rel = "Download"; Depth = 1 },
-    @{ Rel = "Documents"; Depth = 2 },
-    @{ Rel = "Pictures"; Depth = 1 },
-    @{ Rel = "Movies"; Depth = 1 },
-    @{ Rel = "Music"; Depth = 1 },
-    @{ Rel = "Recordings"; Depth = 2 },
-    @{ Rel = "Android/media/com.whatsapp/WhatsApp/Databases"; Depth = 1 },
-    @{ Rel = "Android/media/com.whatsapp/WhatsApp/Backups"; Depth = 1 },
-    @{ Rel = "Android/data/org.telegram.messenger/files"; Depth = 2 }
-  )) {
+
+$deepPairs = @(
+  @{ Rel = "DCIM"; Depth = 2 },
+  @{ Rel = "Download"; Depth = 1 },
+  @{ Rel = "Documents"; Depth = 2 },
+  @{ Rel = "Pictures"; Depth = 1 },
+  @{ Rel = "Movies"; Depth = 1 },
+  @{ Rel = "Music"; Depth = 1 },
+  @{ Rel = "Recordings"; Depth = 2 },
+  @{ Rel = "Android/media/com.whatsapp/WhatsApp/Databases"; Depth = 1 },
+  @{ Rel = "Android/media/com.whatsapp/WhatsApp/Backups"; Depth = 1 },
+  @{ Rel = "Android/data/org.telegram.messenger/files"; Depth = 2 }
+)
+Write-Phase ("2/3 Comparando pastas importantes ({0})" -f $deepPairs.Count)
+$scanIdx = 0
+foreach ($pair in $deepPairs) {
+  $scanIdx++
+  Write-Step -Index $scanIdx -Total $deepPairs.Count -Message ("scan {0}" -f $pair.Rel) -Activity "Comparando (MTP)"
   $folder = Get-MtpFolderByRelPath -RootFolder $mtp.RootFolder -RelPath $pair.Rel
   if ($folder) {
     Walk-Compare -MtpFolder $folder -Rel $pair.Rel -MaxDepth $pair.Depth
   }
+  else {
+    Write-Host ("  (ausente no telefone)") -ForegroundColor DarkGray
+  }
 }
+Write-StepDone -Activity "Comparando (MTP)"
 
-Write-Phase ("Pendencias encontradas: {0}" -f $missingActions.Count)
+Write-Phase ("3/3 Pendencias: {0}" -f $missingActions.Count)
 $show = @($missingActions | Sort-Object Class, Rel)
 $maxShow = 40
 $show | Select-Object -First $maxShow | ForEach-Object {

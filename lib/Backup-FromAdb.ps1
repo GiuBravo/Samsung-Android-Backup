@@ -148,10 +148,19 @@ function Compare-AdbTreeBulk {
 
   Write-Host ("  scanning {0} ..." -f $Rel) -ForegroundColor DarkGray
   $q = Escape-AdbSingleQuote $Remote
+  $scanSw = [Diagnostics.Stopwatch]::StartNew()
+  Write-Heartbeat -Activity "Comparando (ADB)" -Status ("find {0} ..." -f $Rel)
   $r = Invoke-AdbShell "find '$q' -type f -printf '%s|%T@|%P\n' 2>/dev/null"
+  Write-Heartbeat -Activity "Comparando (ADB)" -Status ("parse {0} ({1} linhas, {2})" -f $Rel, @($r.Output).Count, (Format-Elapsed $scanSw.Elapsed))
   $missing = 0
   $outdated = 0
+  $lineIdx = 0
+  $lineTotal = @($r.Output).Count
   foreach ($line in $r.Output) {
+    $lineIdx++
+    if (($lineIdx % 500) -eq 0) {
+      Write-Heartbeat -Activity "Comparando (ADB)" -Status ("parse {0} [{1}/{2}] ({3})" -f $Rel, $lineIdx, $lineTotal, (Format-Elapsed $scanSw.Elapsed)) -PercentComplete ([int](($lineIdx * 100.0) / [math]::Max(1, $lineTotal)))
+    }
     if (-not ($line -match '^(\d+)\|([0-9.]+)\|(.+)$')) { continue }
     $size = [int64]$Matches[1]
     $mtime = [DateTimeOffset]::FromUnixTimeSeconds([int64][double]$Matches[2]).LocalDateTime
