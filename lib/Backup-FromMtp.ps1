@@ -86,9 +86,9 @@ function Wait-FileStable {
       else { $stableHits = 0; $last = $len }
     }
     if ($lastBeat.Elapsed.TotalSeconds -ge 5) {
-      $mb = if ($last -gt 0) { "{0:N1} MB" -f ($last / 1MB) } else { "..." }
+      $sizeTxt = if ($last -gt 0) { Format-Bytes $last } else { "..." }
       $msg = if ($Label) { $Label } else { Split-Path $Path -Leaf }
-      Write-Heartbeat -Activity "Copiando (MTP)" -Status ("aguardando {0} ({1}, {2})" -f $msg, $mb, (Format-Elapsed $sw.Elapsed))
+      Write-Heartbeat -Activity "Copiando (MTP)" -Status ("aguardando {0} ({1}, {2})" -f $msg, $sizeTxt, (Format-Elapsed $sw.Elapsed)) -ForceHost
       $lastBeat.Restart()
     }
     Start-Sleep -Seconds 2
@@ -106,8 +106,13 @@ function Copy-MtpItemToDisk {
   $target = Join-Path $DestDir $ExpectedName
   if ($IsFolder) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
+    $lastBeat = [Diagnostics.Stopwatch]::StartNew()
+    Write-Heartbeat -Activity "Copiando (MTP)" -Status ("aguardando pasta {0}" -f $ExpectedName) -ForceHost
     while (-not (Test-Path -LiteralPath $target) -and $sw.Elapsed.TotalSeconds -lt 120) {
-      Write-Heartbeat -Activity "Copiando (MTP)" -Status ("aguardando pasta {0} ({1})" -f $ExpectedName, (Format-Elapsed $sw.Elapsed))
+      if ($lastBeat.Elapsed.TotalSeconds -ge 5) {
+        Write-Heartbeat -Activity "Copiando (MTP)" -Status ("aguardando pasta {0} ({1})" -f $ExpectedName, (Format-Elapsed $sw.Elapsed)) -ForceHost
+        $lastBeat.Restart()
+      }
       Start-Sleep -Seconds 1
     }
     if (-not (Test-Path -LiteralPath $target)) { throw "Pasta nao apareceu no destino: $target" }
@@ -232,9 +237,10 @@ $deepPairs = @(
 )
 Write-Phase ("2/3 Comparando pastas importantes ({0})" -f $deepPairs.Count)
 $scanIdx = 0
+$scanSwAll = [Diagnostics.Stopwatch]::StartNew()
 foreach ($pair in $deepPairs) {
   $scanIdx++
-  Write-Step -Index $scanIdx -Total $deepPairs.Count -Message ("scan {0}" -f $pair.Rel) -Activity "Comparando (MTP)"
+  Write-Step -Index $scanIdx -Total $deepPairs.Count -Message ("scan {0}" -f $pair.Rel) -Activity "Comparando (MTP)" -Stopwatch $scanSwAll
   $folder = Get-MtpFolderByRelPath -RootFolder $mtp.RootFolder -RelPath $pair.Rel
   if ($folder) {
     Walk-Compare -MtpFolder $folder -Rel $pair.Rel -MaxDepth $pair.Depth
@@ -264,21 +270,39 @@ else {
     Write-Host "Nada a copiar — backup ja esta alinhado." -ForegroundColor Green
   }
   $i = 0
+  $copySw = [Diagnostics.Stopwatch]::StartNew()
+  $verifyFailCount = 0
   foreach ($job in $missingActions) {
     $i++
     $destParent = Join-Path $destRoot ((Split-Path $job.Rel -Parent).Replace("/", [IO.Path]::DirectorySeparatorChar))
     if ([string]::IsNullOrWhiteSpace((Split-Path $job.Rel -Parent))) { $destParent = $destRoot }
-    Write-Step -Index $i -Total $total -Message ("copy {0}" -f $job.Rel) -Activity "Copiando (MTP)"
+    $sizeHint = if ($job.SizeText) { " ({0})" -f $job.SizeText } else { "" }
+    Write-Step -Index $i -Total $total -Message ("copy {0}{1}" -f $job.Rel, $sizeHint) -Activity "Copiando (MTP)" -Stopwatch $copySw
+    $itemSw = [Diagnostics.Stopwatch]::StartNew()
+    $localTarget = Join-Path $destParent (Split-Path $job.Rel -Leaf)
     try {
       Copy-MtpItemToDisk -Shell $mtp.Shell -MtpItem $job.Item -DestDir $destParent -ExpectedName (Split-Path $job.Rel -Leaf) -IsFolder:$job.IsFolder | Out-Null
+      # MTP nao expoe tamanho numerico confiavel; valida existe + nao vazio (arquivo)
+      $verify = Test-CopiedFileIntegrity -LocalPath $localTarget -ExpectedBytes $null -IsDirectory:$job.IsFolder
+      if (-not $verify.Ok) {
+        $verifyFailCount++
+        throw ("integridade {0} (local={1})" -f $verify.Reason, $(if ($null -ne $verify.LocalBytes) { Format-Bytes $verify.LocalBytes } else { "?" }))
+      }
       $copied++
-      $log.Add([PSCustomObject]@{ path = $job.Rel; action = "copied"; class = $job.Class; size = $job.SizeText; modified = $job.ModText }) | Out-Null
-      Write-Host "  OK" -ForegroundColor Green
+      $log.Add([PSCustomObject]@{
+          path = $job.Rel; action = "copied"; class = $job.Class
+          size = $job.SizeText; modified = $job.ModText; verified = $true; bytes = $verify.LocalBytes
+        }) | Out-Null
+      $vHint = if ($null -ne $verify.LocalBytes) { " verificado {0}" -f (Format-Bytes $verify.LocalBytes) } else { " verificado" }
+      Write-Host ("  OK ({0}){1}" -f (Format-Elapsed $itemSw.Elapsed), $vHint) -ForegroundColor Green
     }
     catch {
       $log.Add([PSCustomObject]@{ path = $job.Rel; action = "error"; class = $job.Class; detail = "$_" }) | Out-Null
       Write-Host "  ERRO: $_" -ForegroundColor Red
     }
+  }
+  if ($total -gt 0) {
+    Write-Host ("Resumo MTP: {0} ok (verificados), falhas integridade={1}" -f $copied, $verifyFailCount) -ForegroundColor Cyan
   }
   Write-StepDone -Activity "Copiando (MTP)"
 }

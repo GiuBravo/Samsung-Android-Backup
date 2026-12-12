@@ -237,6 +237,7 @@ Write-Host ""
 $workSorted = @($work | Sort-Object Rel)
 $workTotal = $workSorted.Count
 $workIdx = 0
+$workSw = [Diagnostics.Stopwatch]::StartNew()
 Write-Phase ("Processando {0} itens" -f $workTotal)
 
 foreach ($item in $workSorted) {
@@ -246,7 +247,7 @@ foreach ($item in $workSorted) {
   $pkg = $item.Package
   $isFile = $false
   if ($item.PSObject.Properties.Name -contains "IsFile") { $isFile = [bool]$item.IsFile }
-  Write-Step -Index $workIdx -Total $workTotal -Message $rel -Activity "Backup (Disk)"
+  Write-Step -Index $workIdx -Total $workTotal -Message $rel -Activity "Backup (Disk)" -Stopwatch $workSw
 
   $class = if ($isFile) {
     "importante"
@@ -326,9 +327,20 @@ foreach ($item in $workSorted) {
       $destDir = Split-Path -Parent $destPath
       New-Item -ItemType Directory -Force -Path $destDir | Out-Null
       Copy-Item -LiteralPath $full -Destination $destPath -Force
+      $verify = Test-CopiedFileIntegrity -LocalPath $destPath -ExpectedBytes $bytes
+      if (-not $verify.Ok) {
+        Write-Host ("[{0,-11}] integridade {1}  {2}" -f "FAIL", $verify.Reason, $rel) -ForegroundColor Red
+        Add-Log -RelPath $rel -Class $class -Action "verify_fail" -Bytes $bytes -Reason $verify.Reason
+        continue
+      }
     }
     else {
       Invoke-RoboCopySafe -From $full -To $destPath -Critical:($class -eq "critico")
+      if (-not (Test-Path -LiteralPath $destPath)) {
+        Write-Host ("[{0,-11}] destino ausente  {1}" -f "FAIL", $rel) -ForegroundColor Red
+        Add-Log -RelPath $rel -Class $class -Action "verify_fail" -Bytes $bytes -Reason "missing"
+        continue
+      }
     }
 
     if ($SnapshotCritical -and $class -eq "critico") {
@@ -348,7 +360,7 @@ foreach ($item in $workSorted) {
     Add-Log -RelPath $rel -Class $class -Action $(if ($SnapshotCritical -and $class -eq "critico") { "copied+snapshot" } else { "copied" }) `
       -Bytes $bytes -Reason $reason
     $mb = [math]::Round($bytes / 1MB, 1)
-    Write-Host ("[{0,-11}] {1,8} MB  {2}" -f "copied", $mb, $rel) -ForegroundColor Green
+    Write-Host ("[{0,-11}] {1,8} MB  {2}  (verificado)" -f "copied", $mb, $rel) -ForegroundColor Green
   }
 }
 

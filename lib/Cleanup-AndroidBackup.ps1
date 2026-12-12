@@ -239,9 +239,10 @@ elseif ($final.Count -eq 0) {
 else {
   Write-Phase ("Apagando {0} itens..." -f $final.Count)
   $i = 0
+  $delSw = [Diagnostics.Stopwatch]::StartNew()
   foreach ($c in $final) {
     $i++
-    Write-Step -Index $i -Total $final.Count -Message ("del {0}\{1}" -f $c.Device, $c.Path) -Activity "Cleanup delete"
+    Write-Step -Index $i -Total $final.Count -Message ("del {0}\{1}" -f $c.Device, $c.Path) -Activity "Cleanup delete" -Stopwatch $delSw
     try {
       $ok = $true
       if (Test-Path -LiteralPath $c.Full) {

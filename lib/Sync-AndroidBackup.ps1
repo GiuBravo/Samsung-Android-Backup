@@ -124,11 +124,12 @@ foreach ($dev in $devices) {
     $jobs.Add([PSCustomObject]@{ Rel = $_.Name; Src = $_.FullName; Dst = (Join-Path $destDev $_.Name) }) | Out-Null
   }
 
+  Write-Host ("  Pastas neste dispositivo: {0}" -f $jobs.Count) -ForegroundColor DarkGray
   $j = 0
+  $jobSw = [Diagnostics.Stopwatch]::StartNew()
   foreach ($job in $jobs) {
     $j++
-    Write-Heartbeat -Activity "Sync" -Status ("[{0}/{1}] {2}\{3}" -f $devIdx, $devices.Count, $dev.Name, $job.Rel) `
-      -PercentComplete ([int]((($devIdx - 1) * 100.0 + ($j * 100.0 / [math]::Max(1, $jobs.Count))) / $devices.Count))
+    Write-Step -Index $j -Total $jobs.Count -Message ("{0}\{1}" -f $dev.Name, $job.Rel) -Activity "Sync" -Stopwatch $jobSw
 
     $dstParent = Split-Path -Parent $job.Dst
     if (-not $DryRun -and -not (Test-Path -LiteralPath $dstParent)) {
@@ -137,26 +138,29 @@ foreach ($dev in $devices) {
 
     # /XO = exclui se destino e mais novo ou mesma data; sem /MIR
     # /XD = nao entra em lixo regeneravel
+    # Sem /NP: Invoke-RobocopyWithProgress le o % do arquivo atual
     $robArgs = @(
-      $job.Src, $job.Dst, "/E", "/XO", "/FFT", "/R:1", "/W:1", "/NFL", "/NDL", "/NP", "/NJH", "/NJS",
+      $job.Src, $job.Dst, "/E", "/XO", "/FFT", "/R:1", "/W:1", "/NFL", "/NDL", "/NJH", "/NJS",
       "/XD", ".Trash", ".thumbnails", "cache", "lost+found", "code_cache"
     )
     if ($DryRun) { $robArgs += "/L" }
 
-    $prevEa = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-      $output = & robocopy @robArgs 2>&1
-      $code = $LASTEXITCODE
-    }
-    finally {
-      $ErrorActionPreference = $prevEa
-    }
+    $itemSw = [Diagnostics.Stopwatch]::StartNew()
+    $robResult = Invoke-RobocopyWithProgress -ArgumentList $robArgs -Activity "Sync" `
+      -Label ("{0}\{1}" -f $dev.Name, $job.Rel) -IntervalSec 5
+    $code = [int]$robResult.ExitCode
+    $output = $robResult.Output
     # robocopy bits: 1=copied, 2=extras on dest, 4=mismatch, 8+=error
     # Bit 2 sozinho = F: tem arquivos a mais (ok; nao usamos /MIR)
     $ok = ($code -lt 8)
     $copied = ($code -band 1) -ne 0 -or ($code -band 4) -ne 0
     $extrasOnly = $ok -and -not $copied -and (($code -band 2) -ne 0)
+    # Checagem rapida: destino existe (sem re-hash da arvore)
+    if ($ok -and -not (Test-Path -LiteralPath $job.Dst)) {
+      $ok = $false
+      $copied = $false
+      $extrasOnly = $false
+    }
 
     $results.Add([PSCustomObject]@{
         Device     = $dev.Name
@@ -171,7 +175,7 @@ foreach ($dev in $devices) {
 
     $flag = if (-not $ok) { "ERR" } elseif ($copied) { "UPD" } elseif ($extrasOnly) { "EXT" } else { "OK " }
     $color = if (-not $ok) { "Red" } elseif ($copied) { "Green" } else { "DarkGray" }
-    Write-Host ("  {0} rc={1}  {2}" -f $flag, $code, $job.Rel) -ForegroundColor $color
+    Write-Host ("  {0} rc={1}  {2}  ({3})" -f $flag, $code, $job.Rel, (Format-Elapsed $itemSw.Elapsed)) -ForegroundColor $color
   }
 }
 

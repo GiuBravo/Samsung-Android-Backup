@@ -161,12 +161,26 @@ function Compare-AdbTreeBulk {
     return
   }
 
-  Write-Host ("  scanning {0} ..." -f $Rel) -ForegroundColor DarkGray
+  Write-Host ("  scanning {0} ... (find no telefone; pode demorar)" -f $Rel) -ForegroundColor DarkGray
   $q = Escape-AdbSingleQuote $Remote
   $scanSw = [Diagnostics.Stopwatch]::StartNew()
-  Write-Heartbeat -Activity "Comparando (ADB)" -Status ("find {0} ..." -f $Rel)
-  $r = Invoke-AdbShell "find '$q' -type f -printf '%s|%T@|%P\n' 2>/dev/null"
-  Write-Heartbeat -Activity "Comparando (ADB)" -Status ("parse {0} ({1} linhas, {2})" -f $Rel, @($r.Output).Count, (Format-Elapsed $scanSw.Elapsed))
+  $adbForFind = $AdbPath
+  $findRaw = Invoke-WithConsoleHeartbeat -Activity "Comparando (ADB)" -Status ("find {0}" -f $Rel) -IntervalSec 5 `
+    -ArgumentList @($adbForFind, $q) -Work {
+    param($Adb, $QuotedRemote)
+    $prevEa = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+      $out = & $Adb shell "find '$QuotedRemote' -type f -printf '%s|%T@|%P\n' 2>/dev/null" 2>&1
+      $code = $LASTEXITCODE
+    }
+    finally {
+      $ErrorActionPreference = $prevEa
+    }
+    [PSCustomObject]@{ ExitCode = $code; Output = @($out | ForEach-Object { "$_" }) }
+  }
+  $r = @($findRaw)[-1]
+  Write-Heartbeat -Activity "Comparando (ADB)" -Status ("parse {0} ({1} linhas, {2})" -f $Rel, @($r.Output).Count, (Format-Elapsed $scanSw.Elapsed)) -ForceHost
   $missing = 0
   $outdated = 0
   $lineIdx = 0
@@ -268,9 +282,10 @@ $deepTrees = @(
 $treesToScan = @($deepTrees | Where-Object { (Should-CopyRel $_) -and (Test-AdbPath "$RemoteRoot/$_") })
 Write-Phase ("2/3 Comparando pastas importantes ({0})" -f $treesToScan.Count)
 $scanIdx = 0
+$scanSwAll = [Diagnostics.Stopwatch]::StartNew()
 foreach ($rel in $treesToScan) {
   $scanIdx++
-  Write-Step -Index $scanIdx -Total $treesToScan.Count -Message ("scan {0}" -f $rel) -Activity "Comparando (ADB)"
+  Write-Step -Index $scanIdx -Total $treesToScan.Count -Message ("scan {0}" -f $rel) -Activity "Comparando (ADB)" -Stopwatch $scanSwAll
   Compare-AdbTreeBulk -Rel $rel -Remote "$RemoteRoot/$rel"
 }
 Write-StepDone -Activity "Comparando (ADB)"
@@ -293,30 +308,145 @@ else {
   if ($total -eq 0) {
     Write-Host "Nada a copiar — backup ja esta alinhado." -ForegroundColor Green
   }
+  else {
+    Write-Host ("Copiando {0} itens via ADB (progresso a cada ~3s + arquivos grandes)..." -f $total) -ForegroundColor DarkGray
+  }
   $i = 0
+  $copySw = [Diagnostics.Stopwatch]::StartNew()
+  $reportSw = [Diagnostics.Stopwatch]::StartNew()
+  $errorsCount = 0
+  $verifyFailCount = 0
+  $verifiedCount = 0
   foreach ($job in $pending) {
     $i++
     $localParent = Join-Path $destRoot ((Split-Path $job.Rel -Parent).Replace("/", [IO.Path]::DirectorySeparatorChar))
     if ([string]::IsNullOrWhiteSpace((Split-Path $job.Rel -Parent))) { $localParent = $destRoot }
     New-Item -ItemType Directory -Force -Path $localParent | Out-Null
     $localTarget = Join-Path $destRoot ($job.Rel.Replace("/", [IO.Path]::DirectorySeparatorChar))
-    Write-Step -Index $i -Total $total -Message ("pull {0}" -f $job.Rel) -Activity "Copiando (ADB)"
-    if ($job.Action -eq "pull_dir") {
-      New-Item -ItemType Directory -Force -Path $localTarget | Out-Null
-      $r = Invoke-AdbExe -ArgList @("pull", $job.Remote, $localTarget)
+
+    $knownSize = Get-SizeFromDetailText -Detail $job.Detail
+    $isDirJob = ($job.Action -eq "pull_dir")
+    $isLarge = (($null -ne $knownSize) -and ($knownSize -ge 5MB)) -or $isDirJob
+    $announce = $isLarge -or $i -eq 1 -or $i -eq $total -or $reportSw.Elapsed.TotalSeconds -ge 3
+
+    if ($announce) {
+      $leaf = Split-Path $job.Rel -Leaf
+      $sizeHint = if (($null -ne $knownSize) -and ($knownSize -gt 0)) { " ({0})" -f (Format-Bytes $knownSize) } else { "" }
+      $rate = if ($copySw.Elapsed.TotalSeconds -ge 1 -and ($i - 1) -gt 0) {
+        (" | {0:N0} arq/s" -f (($i - 1) / $copySw.Elapsed.TotalSeconds))
+      } else { "" }
+      Write-Step -Index $i -Total $total -Message ("pull {0}{1}{2}" -f $leaf, $sizeHint, $rate) `
+        -Activity "Copiando (ADB)" -Stopwatch $copySw
+      if (-not $isLarge) {
+        Write-HostHeartbeat -Message ("caminho: {0}" -f $job.Rel) -Force
+      }
+      $reportSw.Restart()
+    }
+
+    $itemSw = [Diagnostics.Stopwatch]::StartNew()
+    $pullOk = $false
+    $lastPullOut = ""
+    $lastVerify = $null
+    $maxAttempts = 2
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+      if ($isDirJob) {
+        New-Item -ItemType Directory -Force -Path $localTarget | Out-Null
+      }
+      elseif ($attempt -gt 1 -and (Test-Path -LiteralPath $localTarget) -and -not (Get-Item -LiteralPath $localTarget -Force).PSIsContainer) {
+        Remove-Item -LiteralPath $localTarget -Force -ErrorAction SilentlyContinue
+      }
+
+      $pullOut = [System.Collections.Generic.List[string]]::new()
+      $lastPullPct = -1
+      $beatSw = [Diagnostics.Stopwatch]::StartNew()
+      $prevEa = $ErrorActionPreference
+      $ErrorActionPreference = 'Continue'
+      try {
+        & $AdbPath pull $job.Remote $localTarget 2>&1 | ForEach-Object {
+          $line = "$_"
+          [void]$pullOut.Add($line)
+          if ($isLarge -and $line -match '\[\s*(\d+)%\]') {
+            $p = [int]$Matches[1]
+            if ($p -ne $lastPullPct -and ($p -eq 100 -or ($p - $lastPullPct) -ge 5 -or $beatSw.Elapsed.TotalSeconds -ge 3)) {
+              $overall = if ($total -gt 0) {
+                [int](((($i - 1) * 100.0) + $p) / $total)
+              } else { $p }
+              Write-Heartbeat -Activity "Copiando (ADB)" `
+                -Status ("[{0}/{1}] {2}% {3} ({4})" -f $i, $total, $p, (Split-Path $job.Rel -Leaf), (Format-Elapsed $itemSw.Elapsed)) `
+                -PercentComplete $overall -ForceHost
+              $lastPullPct = $p
+              $beatSw.Restart()
+            }
+          }
+          elseif ($line -match '(?i)error|failed|permission' -and $line.Trim() -ne '') {
+            Write-HostHeartbeat -Message $line -Color DarkYellow -Force
+          }
+        }
+        $pullCode = $LASTEXITCODE
+      }
+      finally {
+        $ErrorActionPreference = $prevEa
+      }
+      $lastPullOut = ($pullOut -join ' ')
+
+      if ($pullCode -ne 0) {
+        if ($attempt -lt $maxAttempts) {
+          Write-HostHeartbeat -Message ("pull falhou exit={0}; retentando ({1}/{2})" -f $pullCode, $attempt, $maxAttempts) -Color DarkYellow -Force
+          continue
+        }
+        break
+      }
+
+      $lastVerify = Test-CopiedFileIntegrity -LocalPath $localTarget -ExpectedBytes $knownSize -IsDirectory:$isDirJob
+      if ($lastVerify.Ok) {
+        $pullOk = $true
+        break
+      }
+
+      if ($attempt -lt $maxAttempts) {
+        Write-HostHeartbeat -Message ("integridade {0} (local={1} esperado={2}); retentando ({3}/{4})" -f `
+            $lastVerify.Reason,
+            $(if ($null -ne $lastVerify.LocalBytes) { Format-Bytes $lastVerify.LocalBytes } else { "?" }),
+            $(if ($null -ne $lastVerify.ExpectedBytes) { Format-Bytes $lastVerify.ExpectedBytes } else { "?" }),
+            $attempt, $maxAttempts) -Color DarkYellow -Force
+      }
+    }
+
+    if (-not $pullOk) {
+      $errorsCount++
+      if ($lastVerify -and -not $lastVerify.Ok) {
+        $verifyFailCount++
+        Write-Host ("  ERRO integridade [{0}/{1}] {2} local={3} esperado={4}  {5}" -f `
+            $i, $total, $lastVerify.Reason,
+            $(if ($null -ne $lastVerify.LocalBytes) { Format-Bytes $lastVerify.LocalBytes } else { "?" }),
+            $(if ($null -ne $lastVerify.ExpectedBytes) { Format-Bytes $lastVerify.ExpectedBytes } else { "?" }),
+            $job.Rel) -ForegroundColor Red
+        $log.Add([PSCustomObject]@{
+            path = $job.Rel; action = "verify_fail"; class = $job.Class
+            detail = ("{0}; local={1}; expected={2}; pull={3}" -f $lastVerify.Reason, $lastVerify.LocalBytes, $lastVerify.ExpectedBytes, $lastPullOut)
+          }) | Out-Null
+      }
+      else {
+        Write-Host ("  ERRO [{0}/{1}] pull {2}" -f $i, $total, $job.Rel) -ForegroundColor Red
+        $log.Add([PSCustomObject]@{ path = $job.Rel; action = "error"; class = $job.Class; detail = $lastPullOut }) | Out-Null
+      }
     }
     else {
-      $r = Invoke-AdbExe -ArgList @("pull", $job.Remote, $localTarget)
-    }
-    if ($r.ExitCode -ne 0) {
-      Write-Host ("  ERRO exit={0} {1}" -f $r.ExitCode, ($r.Output -join ' ')) -ForegroundColor Red
-      $log.Add([PSCustomObject]@{ path = $job.Rel; action = "error"; class = $job.Class; detail = ($r.Output -join ' ') }) | Out-Null
-    }
-    else {
-      Write-Host "  OK" -ForegroundColor Green
       $script:copied++
-      $log.Add([PSCustomObject]@{ path = $job.Rel; action = "copied"; class = $job.Class }) | Out-Null
+      $verifiedCount++
+      $log.Add([PSCustomObject]@{
+          path = $job.Rel; action = "copied"; class = $job.Class
+          verified = $true; bytes = $lastVerify.LocalBytes
+        }) | Out-Null
+      if ($isLarge -or $announce) {
+        $vHint = if ($null -ne $lastVerify.LocalBytes) { " verificado {0}" -f (Format-Bytes $lastVerify.LocalBytes) } else { " verificado" }
+        Write-Host ("  OK [{0}/{1}] ({2}){3}" -f $i, $total, (Format-Elapsed $itemSw.Elapsed), $vHint) -ForegroundColor Green
+      }
     }
+  }
+  if ($total -gt 0) {
+    Write-Host ("Resumo copia: {0} ok (verificados), {1} erro(s) [{2} integridade], {3} total em {4}" -f `
+        $copied, $errorsCount, $verifyFailCount, $total, (Format-Elapsed $copySw.Elapsed)) -ForegroundColor Cyan
   }
   Write-StepDone -Activity "Copiando (ADB)"
 }
@@ -333,7 +463,11 @@ $reportPath = Join-Path $reportsDir "backup-adb-$safeName-$stamp.json"
   log       = $log
   copied    = $copied
   skipped   = $skipped
+  verified  = $(if ($DryRun) { 0 } else { $verifiedCount })
+  verifyFail = $(if ($DryRun) { 0 } else { $verifyFailCount })
+  integrity = "size+exists (no hash)"
 } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $reportPath -Encoding UTF8
 
 Write-Host "`nRelatorio: $reportPath"
-Write-Host ("Copied={0} SkippedPolicy={1} PendingListed={2}" -f $copied, $skipped, $pending.Count)
+Write-Host ("Copied={0} Verified={1} VerifyFail={2} SkippedPolicy={3} PendingListed={4}" -f `
+    $copied, $(if ($DryRun) { 0 } else { $verifiedCount }), $(if ($DryRun) { 0 } else { $verifyFailCount }), $skipped, $pending.Count)
