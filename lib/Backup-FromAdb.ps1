@@ -44,16 +44,31 @@ New-Item -ItemType Directory -Force -Path $destRoot, $reportsDir | Out-Null
 
 function Invoke-AdbExe {
   param([string[]]$ArgList)
-  $out = & $AdbPath @ArgList 2>&1
-  $code = $LASTEXITCODE
+  # adb writes progress to stderr; with ErrorAction=Stop that becomes a terminating error
+  $prevEa = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    $out = & $AdbPath @ArgList 2>&1
+    $code = $LASTEXITCODE
+  }
+  finally {
+    $ErrorActionPreference = $prevEa
+  }
   return [PSCustomObject]@{ ExitCode = $code; Output = @($out | ForEach-Object { "$_" }) }
 }
 
 function Invoke-AdbShell {
   param([Parameter(Mandatory)][string]$Command)
   # IMPORTANT on Windows: pass the remote command as ONE argument after "shell"
-  $out = & $AdbPath shell $Command 2>&1
-  $code = $LASTEXITCODE
+  $prevEa = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    $out = & $AdbPath shell $Command 2>&1
+    $code = $LASTEXITCODE
+  }
+  finally {
+    $ErrorActionPreference = $prevEa
+  }
   return [PSCustomObject]@{ ExitCode = $code; Output = @($out | ForEach-Object { "$_" }) }
 }
 

@@ -66,16 +66,19 @@ function Resolve-DestDeviceFolder {
   return $exact
 }
 
-$devices = if ($Device) {
-  @(Get-Item -LiteralPath (Join-Path $SourceRoot $Device))
-}
-else {
-  @(Get-ChildItem -LiteralPath $SourceRoot -Directory -Force -EA SilentlyContinue | Where-Object {
+# Outer @() is required: PowerShell unwraps single-element arrays returned from if/else
+$devices = @(
+  if ($Device) {
+    Get-Item -LiteralPath (Join-Path $SourceRoot $Device)
+  }
+  else {
+    Get-ChildItem -LiteralPath $SourceRoot -Directory -Force -EA SilentlyContinue | Where-Object {
       -not $skipDirNames.Contains($_.Name) -and
       $_.Name -notlike "backup-*" -and
       $_.Name -notmatch '\.(ps1|json)$'
-    })
-}
+    }
+  }
+)
 
 Write-Host ("Sync — {0}" -f $(if ($DryRun) { "DryRun" } else { "EXECUTE" })) -ForegroundColor Cyan
 Write-Host ("De:  {0}" -f $SourceRoot)
@@ -140,8 +143,15 @@ foreach ($dev in $devices) {
     )
     if ($DryRun) { $robArgs += "/L" }
 
-    $output = & robocopy @robArgs 2>&1
-    $code = $LASTEXITCODE
+    $prevEa = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+      $output = & robocopy @robArgs 2>&1
+      $code = $LASTEXITCODE
+    }
+    finally {
+      $ErrorActionPreference = $prevEa
+    }
     # robocopy bits: 1=copied, 2=extras on dest, 4=mismatch, 8+=error
     # Bit 2 sozinho = F: tem arquivos a mais (ok; nao usamos /MIR)
     $ok = ($code -lt 8)
