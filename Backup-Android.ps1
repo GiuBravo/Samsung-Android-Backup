@@ -23,8 +23,8 @@
   .\Backup-Android.ps1 Classify -DeviceName "Galaxy S23 FE SM-S711B DS"
   .\Backup-Android.ps1 Cleanup -DeviceName "Galaxy S23 FE SM-S711B DS"
   .\Backup-Android.ps1 Cleanup -BackupRoot "F:\Samsung" -IncludeRebaixavel -Execute -Fast
-  .\Backup-Android.ps1 Sync -BackupRoot "E:\Samsung" -SyncTo "F:\Samsung" -DryRun
-  .\Backup-Android.ps1 Sync -BackupRoot "E:\Samsung" -SyncTo "F:\Samsung"
+  .\Backup-Android.ps1 Sync -BackupRoot "E:\Samsung" -SyncTo "F:\Samsung" -OnlyExistingDest -DryRun
+  .\Backup-Android.ps1 Sync -BackupRoot "E:\Samsung" -SyncTo "F:\Samsung" -OnlyExistingDest
   .\Backup-Android.ps1 Backup -DeviceMatch "S23 FE" -DeviceName "Galaxy S23 FE SM-S711B DS" -DryRun
   .\Backup-Android.ps1 Backup -DeviceMatch "S23 FE" -DeviceName "Galaxy S23 FE SM-S711B DS"
   .\Backup-Android.ps1 CleanupWhatsAppDb -DeviceName "Galaxy S23 FE SM-S711B DS" -AlsoPhone
@@ -55,6 +55,7 @@ param(
   [switch]$IncludeRebaixavel,
   [switch]$IncludeVerificar,
   [switch]$IncludeApk,
+  [switch]$OnlyExistingDest,
   [string[]]$OnlyPaths,
   [int]$MinSizeMB = 1
 )
@@ -141,11 +142,11 @@ COMANDOS
   .\Backup-Android.ps1 Cleanup -BackupRoot "F:\Samsung" -IncludeRebaixavel
       -> Lista o que pode apagar no HD. Use -Execute -Fast para apagar.
 
-  .\Backup-Android.ps1 Sync -BackupRoot "E:\Samsung" -SyncTo "F:\Samsung" -DryRun
-      -> Mostra o que falta copiar entre HDs (sem gravar)
+  .\Backup-Android.ps1 Sync -BackupRoot "E:\Samsung" -SyncTo "F:\Samsung" -OnlyExistingDest -DryRun
+      -> Mostra o que falta copiar so para aparelhos ja presentes no destino
 
-  .\Backup-Android.ps1 Sync -BackupRoot "E:\Samsung" -SyncTo "F:\Samsung"
-      -> Copia midia/importante que falta no HD destino
+  .\Backup-Android.ps1 Sync -BackupRoot "E:\Samsung" -SyncTo "F:\Samsung" -OnlyExistingDest
+      -> Copia midia/importante que falta (nao cria pastas de aparelhos novos)
 
   .\Backup-Android.ps1 Backup -DeviceName "Galaxy S23 FE SM-S711B DS" -DryRun
       -> Simula o que ainda falta copiar do telefone (nao grava)
@@ -351,9 +352,10 @@ function Invoke-Sync {
   $engine = Join-Path $here "lib\Sync-AndroidBackup.ps1"
   if (-not (Test-Path -LiteralPath $engine)) { throw "Sync ausente: $engine" }
   $syncArgs = @{
-    SourceRoot = $BackupRoot
-    DestRoot   = $SyncTo
-    DryRun     = $DryRun
+    SourceRoot       = $BackupRoot
+    DestRoot         = $SyncTo
+    DryRun           = $DryRun
+    OnlyExistingDest = $OnlyExistingDest
   }
   if ($DeviceName) {
     $safe = New-SafeDeviceFolderName $DeviceName

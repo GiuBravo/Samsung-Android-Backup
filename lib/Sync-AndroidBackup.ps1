@@ -6,10 +6,13 @@
   Usa robocopy /E /XO (copia o que falta ou e mais novo). NAO espelha (/MIR) — nada e apagado no destino.
   Copia so pastas de usuario e midia (DCIM, WhatsApp, Telegram files, etc.).
   Nao copia OBB, caches, Trash nem pacotes rebaixaveis de Android/data.
+  Com -OnlyExistingDest, so sincroniza aparelhos cuja pasta ja existe no destino
+  (nao cria pastas novas, ex.: S23 FE se ainda nao estiver em F:\Samsung).
 
 .EXAMPLE
   .\lib\Sync-AndroidBackup.ps1 -SourceRoot "E:\Samsung" -DestRoot "F:\Samsung" -DryRun
   .\lib\Sync-AndroidBackup.ps1 -SourceRoot "E:\Samsung" -DestRoot "F:\Samsung"
+  .\lib\Sync-AndroidBackup.ps1 -SourceRoot "E:\Samsung" -DestRoot "F:\Samsung" -OnlyExistingDest
 #>
 [CmdletBinding()]
 param(
@@ -17,6 +20,7 @@ param(
   [Parameter(Mandatory)][string]$DestRoot,
   [string]$Device,
   [switch]$DryRun,
+  [switch]$OnlyExistingDest,
   [string]$OutReport
 )
 
@@ -68,6 +72,12 @@ function Resolve-DestDeviceFolder {
   return $exact
 }
 
+function Test-DestDeviceExists {
+  param([string]$SourceName)
+  $resolved = Resolve-DestDeviceFolder -SourceName $SourceName
+  return (Test-Path -LiteralPath $resolved)
+}
+
 # Outer @() is required: PowerShell unwraps single-element arrays returned from if/else
 $devices = @(
   if ($Device) {
@@ -82,9 +92,19 @@ $devices = @(
   }
 )
 
+if ($OnlyExistingDest) {
+  $before = $devices.Count
+  $devices = @($devices | Where-Object { Test-DestDeviceExists -SourceName $_.Name })
+  $skipped = $before - $devices.Count
+  if ($skipped -gt 0) {
+    Write-Host ("OnlyExistingDest: pulando {0} aparelho(s) sem pasta no destino" -f $skipped) -ForegroundColor Yellow
+  }
+}
+
 Write-Host ("Sync — {0}" -f $(if ($DryRun) { "DryRun" } else { "EXECUTE" })) -ForegroundColor Cyan
 Write-Host ("De:  {0}" -f $SourceRoot)
 Write-Host ("Para:{0}" -f $DestRoot)
+if ($OnlyExistingDest) { Write-Host "Modo: so aparelhos ja existentes no destino" -ForegroundColor Cyan }
 Write-Host ("Dispositivos fonte: {0}" -f $devices.Count)
 
 $results = [System.Collections.Generic.List[object]]::new()
@@ -96,6 +116,10 @@ foreach ($dev in $devices) {
   Write-Step -Index $devIdx -Total $devices.Count -Message ("{0} -> {1}" -f $dev.Name, (Split-Path $destDev -Leaf)) -Activity "Sync devices"
 
   if (-not (Test-Path -LiteralPath $destDev)) {
+    if ($OnlyExistingDest) {
+      Write-Host ("  pulando (pasta destino inexistente): {0}" -f $destDev) -ForegroundColor Yellow
+      continue
+    }
     if ($DryRun) {
       Write-Host ("  [DryRun] criaria pasta destino: {0}" -f $destDev) -ForegroundColor Yellow
     }
