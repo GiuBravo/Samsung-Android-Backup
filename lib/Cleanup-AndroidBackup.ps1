@@ -81,9 +81,10 @@ if ($Fast) { Write-Host "Fast: sem medir tamanho antes de apagar" -ForegroundCol
 
 function Get-FolderBytes([string]$Path) {
   if ($Fast -and $Execute) { return [int64]0 }
-  $sum = (Get-ChildItem -LiteralPath $Path -Recurse -File -Force -EA SilentlyContinue | Measure-Object Length -Sum).Sum
-  if ($null -eq $sum) { return [int64]0 }
-  return [int64]$sum
+  # StrictMode: Measure-Object omits Sum when there are no files
+  $m = Get-ChildItem -LiteralPath $Path -Recurse -File -Force -EA SilentlyContinue | Measure-Object -Property Length -Sum
+  if ($null -eq $m -or $null -eq $m.PSObject.Properties['Sum'] -or $null -eq $m.Sum) { return [int64]0 }
+  return [int64]$m.Sum
 }
 
 function Remove-TreeFast([string]$Path) {

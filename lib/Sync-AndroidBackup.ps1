@@ -35,6 +35,8 @@ if (-not (Test-Path -LiteralPath $DestRoot)) {
 $aliases = @{
   "Galaxy S20+ SM-G985F (Helen)" = @("Galaxy S20+ SM-G985F")
   "Galaxy S20+ SM-G985F"         = @("Galaxy S20+ SM-G985F (Helen)")
+  "Galaxy S23 FE SM-S711B DS"    = @("Galaxy S23 FE")
+  "Galaxy S23 FE"                = @("Galaxy S23 FE SM-S711B DS")
 }
 
 $skipDirNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -138,16 +140,32 @@ foreach ($dev in $devices) {
 
     # /XO = exclui se destino e mais novo ou mesma data; sem /MIR
     # /XD = nao entra em lixo regeneravel
-    # Sem /NP: Invoke-RobocopyWithProgress le o % do arquivo atual
+    # Sem /NFL /NP: log com nomes + % para o heartbeat (Invoke-RobocopyWithProgress usa /LOG)
     $robArgs = @(
-      $job.Src, $job.Dst, "/E", "/XO", "/FFT", "/R:1", "/W:1", "/NFL", "/NDL", "/NJH", "/NJS",
+      $job.Src, $job.Dst, "/E", "/XO", "/FFT", "/R:1", "/W:1", "/BYTES", "/NDL", "/NJH", "/NJS",
       "/XD", ".Trash", ".thumbnails", "cache", "lost+found", "code_cache"
     )
     if ($DryRun) { $robArgs += "/L" }
 
+    $label = ("{0}\{1}" -f $dev.Name, $job.Rel)
+    $expectFiles = $null
+    $expectBytes = $null
+    if (-not $DryRun) {
+      $plan = Get-RobocopyCopyPlan -ArgumentList $robArgs -Activity "Sync" -Label $label
+      if ($plan.FilesToCopy -gt 0 -or $plan.BytesToCopy -gt 0) {
+        $expectFiles = [int]$plan.FilesToCopy
+        $expectBytes = [int64]$plan.BytesToCopy
+        Write-Host ("  plano {0}: {1} arq, {2}" -f $job.Rel, $expectFiles, (Format-Bytes $expectBytes)) -ForegroundColor DarkGray
+      }
+      else {
+        Write-Host ("  plano {0}: nada a copiar" -f $job.Rel) -ForegroundColor DarkGray
+      }
+    }
+
     $itemSw = [Diagnostics.Stopwatch]::StartNew()
     $robResult = Invoke-RobocopyWithProgress -ArgumentList $robArgs -Activity "Sync" `
-      -Label ("{0}\{1}" -f $dev.Name, $job.Rel) -IntervalSec 5
+      -Label $label -IntervalSec 5 -ExpectedFiles $expectFiles -ExpectedBytes $expectBytes `
+      -DestPath $job.Dst
     $code = [int]$robResult.ExitCode
     $output = $robResult.Output
     # robocopy bits: 1=copied, 2=extras on dest, 4=mismatch, 8+=error
@@ -175,7 +193,11 @@ foreach ($dev in $devices) {
 
     $flag = if (-not $ok) { "ERR" } elseif ($copied) { "UPD" } elseif ($extrasOnly) { "EXT" } else { "OK " }
     $color = if (-not $ok) { "Red" } elseif ($copied) { "Green" } else { "DarkGray" }
-    Write-Host ("  {0} rc={1}  {2}  ({3})" -f $flag, $code, $job.Rel, (Format-Elapsed $itemSw.Elapsed)) -ForegroundColor $color
+    $xfer = ""
+    if ($robResult.FilesSeen -gt 0 -or $robResult.BytesSeen -gt 0) {
+      $xfer = (" | {0} arq, {1}" -f $robResult.FilesSeen, (Format-Bytes ([int64]$robResult.BytesSeen)))
+    }
+    Write-Host ("  {0} rc={1}  {2}  ({3}{4})" -f $flag, $code, $job.Rel, (Format-Elapsed $itemSw.Elapsed), $xfer) -ForegroundColor $color
   }
 }
 

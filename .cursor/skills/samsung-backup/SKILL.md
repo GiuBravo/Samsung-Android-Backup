@@ -98,7 +98,7 @@ Confirm before non-DryRun phone deletes.
 
 ## Progress / long runs
 
-Scripts print phases, `[n/m] (%)`, elapsed/ETA/restantes, and console heartbeats (`.. Activity | status`) every few seconds. ADB aggregates small-file pulls (~3s) and streams % on large files; Sync robocopy shows live %/elapsed (no `/NP`). After copy, fast integrity check: local exists + size match when known (ADB/Disk); MTP checks exists/non-empty; Sync checks dest path exists — no hashing. ADB retries once on size mismatch. For long jobs: run in background, monitor the terminal file, and give short status updates. Do not kill a healthy ADB/MTP/Sync because one folder is slow—look for heartbeat lines first.
+Scripts print phases, `[n/m] (%)`, elapsed/ETA/restantes, and console heartbeats (`.. Activity | status`) every few seconds. ADB aggregates small-file pulls (~3s) and streams % on large files; Sync measures a robocopy `/L` plan then heartbeats with current file, arq restantes, GB, MB/s, ETA and free space (via `/LOG`, no `/NFL`/`/NP`). After copy, fast integrity check: local exists + size match when known (ADB/Disk); MTP checks exists/non-empty; Sync checks dest path exists — no hashing. ADB retries once on size mismatch. For long jobs: run in background, monitor the terminal file, and give short status updates. Do not kill a healthy ADB/MTP/Sync because one folder is slow—look for heartbeat lines first.
 
 ## Do not
 

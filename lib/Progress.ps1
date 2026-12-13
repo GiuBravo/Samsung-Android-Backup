@@ -32,6 +32,120 @@ function Format-Bytes([long]$Bytes) {
   return ("{0} B" -f $Bytes)
 }
 
+function Format-Rate([double]$BytesPerSec) {
+  if ($BytesPerSec -le 0) { return "?" }
+  if ($BytesPerSec -ge 1GB) { return ("{0:N2} GB/s" -f ($BytesPerSec / 1GB)) }
+  if ($BytesPerSec -ge 1MB) { return ("{0:N1} MB/s" -f ($BytesPerSec / 1MB)) }
+  if ($BytesPerSec -ge 1KB) { return ("{0:N0} KB/s" -f ($BytesPerSec / 1KB)) }
+  return ("{0:N0} B/s" -f $BytesPerSec)
+}
+
+function Format-EtaFromBytes {
+  param(
+    [TimeSpan]$Elapsed,
+    [long]$DoneBytes,
+    [long]$TotalBytes
+  )
+  if ($DoneBytes -le 0 -or $TotalBytes -le $DoneBytes -or $Elapsed.TotalSeconds -lt 2) {
+    return "?"
+  }
+  $bps = $DoneBytes / $Elapsed.TotalSeconds
+  if ($bps -le 0) { return "?" }
+  $remainSec = ($TotalBytes - $DoneBytes) / $bps
+  return (Format-Elapsed ([TimeSpan]::FromSeconds([math]::Max(0, $remainSec))))
+}
+
+function Get-PathFreeBytes([string]$Path) {
+  try {
+    $full = [IO.Path]::GetFullPath($Path)
+    $root = [IO.Path]::GetPathRoot($full)
+    if ([string]::IsNullOrWhiteSpace($root)) { return $null }
+    $drive = Get-PSDrive -Name $root.TrimEnd('\').TrimEnd(':') -PSProvider FileSystem -ErrorAction SilentlyContinue
+    if ($drive -and $null -ne $drive.Free) { return [int64]$drive.Free }
+  }
+  catch { }
+  return $null
+}
+
+function ConvertFrom-RobocopySizeToken {
+  param([string]$Token)
+  if ([string]::IsNullOrWhiteSpace($Token)) { return $null }
+  $t = $Token.Trim() -replace ',', '.'
+  if ($t -match '^(?i)([\d.]+)\s*([kmg])?$') {
+    $n = [double]$Matches[1]
+    $unit = if ($Matches[2]) { $Matches[2].ToLowerInvariant() } else { '' }
+    switch ($unit) {
+      'k' { return [int64]($n * 1KB) }
+      'm' { return [int64]($n * 1MB) }
+      'g' { return [int64]($n * 1GB) }
+      default { return [int64]$n }
+    }
+  }
+  return $null
+}
+
+function Get-RobocopyCopyPlan {
+  <#
+  .SYNOPSIS
+    Dry-run rapido (/L) para saber quantos arquivos/bytes o robocopy pretende copiar.
+  #>
+  param(
+    [Parameter(Mandatory)][string[]]$ArgumentList,
+    [string]$Activity = "Sync",
+    [string]$Label = "planejando"
+  )
+  $outFile = Join-Path ([IO.Path]::GetTempPath()) ("robocopy-plan-{0}.log" -f [guid]::NewGuid().ToString('N'))
+  $nullOut = [IO.Path]::GetTempFileName()
+  $nullErr = [IO.Path]::GetTempFileName()
+  try {
+    $planArgs = [System.Collections.Generic.List[string]]::new()
+    foreach ($a in $ArgumentList) {
+      if ($a -match '(?i)^/(LOG|TEE|NP|NFL|NDL|NJH|NJS|NC|NS|BYTES|L)([:+].*)?$') { continue }
+      [void]$planArgs.Add($a)
+    }
+    foreach ($extra in @('/L', '/BYTES', '/NJH', '/NDL', '/NFL', '/NC', '/NS', '/NP', "/LOG:$outFile")) {
+      [void]$planArgs.Add($extra)
+    }
+    $argLine = (
+      $planArgs | ForEach-Object {
+        $a = "$_"
+        if ($a -match '[\s"]') { '"' + ($a -replace '"', '""') + '"' } else { $a }
+      }
+    ) -join ' '
+
+    Write-Heartbeat -Activity $Activity -Status ("{0} — medindo o que falta..." -f $Label) -ForceHost
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $p = Start-Process -FilePath "robocopy.exe" -ArgumentList $argLine -NoNewWindow -PassThru `
+      -RedirectStandardOutput $nullOut -RedirectStandardError $nullErr
+    while (-not $p.HasExited) {
+      Start-Sleep -Seconds 5
+      Write-Heartbeat -Activity $Activity -Status ("{0} — medindo o que falta ({1})" -f $Label, (Format-Elapsed $sw.Elapsed)) -ForceHost
+    }
+    $text = @(Get-Content -LiteralPath $outFile -Encoding Default -ErrorAction SilentlyContinue)
+    $files = 0
+    $bytes = [int64]0
+    foreach ($line in $text) {
+      # Coluna "Copiada/Copied" = 2a (Total Copied Skipped ...) — EN ou PT-BR
+      if ("$line" -match '(?i)^\s*(?:Files|Arquivos)\s*:\s*(.*)$') {
+        $cols = @([regex]::Matches($Matches[1], '[\d]+') | ForEach-Object { [int]$_.Value })
+        if ($cols.Count -ge 2) { $files = $cols[1] }
+      }
+      elseif ("$line" -match '(?i)^\s*Bytes\s*:\s*(.*)$') {
+        $cols = @([regex]::Matches($Matches[1], '[\d]+') | ForEach-Object { [int64]$_.Value })
+        if ($cols.Count -ge 2) { $bytes = $cols[1] }
+      }
+    }
+    return [PSCustomObject]@{
+      FilesToCopy = $files
+      BytesToCopy = $bytes
+      ExitCode    = [int]$p.ExitCode
+    }
+  }
+  finally {
+    Remove-Item -LiteralPath $outFile, $nullOut, $nullErr -Force -ErrorAction SilentlyContinue
+  }
+}
+
 function Get-SizeFromDetailText {
   param([string]$Detail)
   if ([string]::IsNullOrWhiteSpace($Detail)) { return $null }
@@ -188,64 +302,247 @@ function Invoke-WithConsoleHeartbeat {
   }
 }
 
+function Update-RobocopyProgressState {
+  <#
+  .SYNOPSIS
+    Le novas linhas do /LOG do robocopy e atualiza o hashtable de estado.
+  #>
+  param(
+    [Parameter(Mandatory)]$State,
+    [Parameter(Mandatory)][string]$OutFile,
+    [Parameter(Mandatory)][string]$FileLineRe
+  )
+  if (-not (Test-Path -LiteralPath $OutFile)) { return }
+  try {
+    $fs = [IO.File]::Open($OutFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+      if ($fs.Length -le [int64]$State.ReadPos) { return }
+      $fs.Position = [int64]$State.ReadPos
+      $sr = New-Object IO.StreamReader($fs, [Text.Encoding]::Default, $true, 4096, $true)
+      try {
+        $chunk = $sr.ReadToEnd()
+        $State.ReadPos = $fs.Position
+      }
+      finally { $sr.Dispose() }
+    }
+    finally { $fs.Dispose() }
+  }
+  catch { return }
+
+  $text = [string]$State.Partial + $chunk
+  $lines = [regex]::Split($text, '\r\n|\n|\r')
+  if ($text -match '(\r\n|\n|\r)$') {
+    $State.Partial = ""
+  }
+  else {
+    $State.Partial = $lines[-1]
+    if ($lines.Count -le 1) { $lines = @() }
+    else { $lines = $lines[0..($lines.Count - 2)] }
+  }
+
+  foreach ($line in $lines) {
+    $s = "$line"
+    if ($s -match $FileLineRe) {
+      if ([int64]$State.PendingSize -gt 0) {
+        $State.BytesCommitted = [int64]$State.BytesCommitted + [int64]$State.PendingSize
+        $State.PendingSize = [int64]0
+      }
+      $sz = ConvertFrom-RobocopySizeToken ($Matches[1] -replace '\s+', '')
+      if ($null -eq $sz) { $sz = ConvertFrom-RobocopySizeToken $Matches[1] }
+      $name = ($Matches[2] -replace '^\s+|\s+$', '')
+      if ($name) {
+        $State.FilesDone = [int]$State.FilesDone + 1
+        $State.PendingSize = if ($null -ne $sz -and $sz -gt 0) { [int64]$sz } else { [int64]0 }
+        $State.CurrentSize = [int64]$State.PendingSize
+        $leaf = Split-Path -Leaf $name
+        $State.CurrentFile = if ($leaf) { $leaf } else { $name }
+        $State.CurrentPct = $null
+      }
+    }
+    elseif ($s -match '^\s*([\d.]+)\s*%') {
+      $State.CurrentPct = $Matches[1]
+      if ([double]$State.CurrentPct -ge 100 -and [int64]$State.PendingSize -gt 0) {
+        $State.BytesCommitted = [int64]$State.BytesCommitted + [int64]$State.PendingSize
+        $State.PendingSize = [int64]0
+        $State.CurrentPct = '100'
+      }
+    }
+  }
+}
+
 function Invoke-RobocopyWithProgress {
   <#
   .SYNOPSIS
-    Roda robocopy e imprime progresso no console (%, tempo decorrido) em vez de ficar mudo.
+    Roda robocopy gravando /LOG (sem pipe buffered) e imprime progresso rico no console.
   #>
   param(
     [Parameter(Mandatory)][string[]]$ArgumentList,
     [string]$Activity = "Sync",
     [string]$Label = "robocopy",
-    [int]$IntervalSec = 5
+    [int]$IntervalSec = 5,
+    [Nullable[int]]$ExpectedFiles,
+    [Nullable[int64]]$ExpectedBytes,
+    [string]$DestPath
   )
-  # /NP esconde % — remover se vier no args
-  $argsNoNp = @($ArgumentList | Where-Object { $_ -notin @('/NP', '/np', '/Np') })
-  # Start-Process junta args com espaco; aspas obrigatorias em caminhos com espaco
+  # Remover flags que atrapalham progresso / log proprio
+  $clean = [System.Collections.Generic.List[string]]::new()
+  foreach ($a in $ArgumentList) {
+    if ($a -match '(?i)^/(NP|NFL|LOG|TEE)([:+].*)?$') { continue }
+    [void]$clean.Add($a)
+  }
+
+  $outFile = Join-Path ([IO.Path]::GetTempPath()) ("robocopy-progress-{0}.log" -f [guid]::NewGuid().ToString('N'))
+  [void]$clean.Add("/LOG:$outFile")
+
   $argLine = (
-    $argsNoNp | ForEach-Object {
+    $clean | ForEach-Object {
       $a = "$_"
       if ($a -match '[\s"]') { '"' + ($a -replace '"', '""') + '"' } else { $a }
     }
   ) -join ' '
 
-  $outFile = [IO.Path]::GetTempFileName()
-  $errFile = [IO.Path]::GetTempFileName()
   $sw = [Diagnostics.Stopwatch]::StartNew()
-  Write-Heartbeat -Activity $Activity -Status $Label -ForceHost
+  $st = @{
+    ReadPos        = [int64]0
+    Partial        = ""
+    FilesDone      = 0
+    BytesCommitted = [int64]0
+    PendingSize    = [int64]0
+    CurrentFile    = $null
+    CurrentPct     = $null
+    CurrentSize    = [int64]0
+  }
+  $lastFreeCheck = [datetime]::MinValue
+  $freeHint = $null
+  if ($DestPath) {
+    $free = Get-PathFreeBytes $DestPath
+    if ($null -ne $free) { $freeHint = Format-Bytes $free }
+  }
 
+  $expectTxt = ""
+  if (($null -ne $ExpectedFiles -and $ExpectedFiles -gt 0) -or ($null -ne $ExpectedBytes -and $ExpectedBytes -gt 0)) {
+    $parts = @()
+    if ($null -ne $ExpectedFiles -and $ExpectedFiles -gt 0) { $parts += ("{0} arq" -f $ExpectedFiles) }
+    if ($null -ne $ExpectedBytes -and $ExpectedBytes -gt 0) { $parts += (Format-Bytes $ExpectedBytes) }
+    $expectTxt = " | plano: " + ($parts -join ', ')
+  }
+  $startStatus = ("{0}{1}" -f $Label, $expectTxt)
+  if ($freeHint) { $startStatus += (" | livre {0}" -f $freeHint) }
+  Write-Heartbeat -Activity $Activity -Status $startStatus -ForceHost
+
+  # EN + PT-BR (Novo Arquivo, Mais recente, ...)
+  $fileLineRe = '(?i)^\s*(?:\*EXTRA File|New\s+File|Newer|Older|Modified|Novo\s+Arquivo|Mais\s+recente|Mais\s+antigo|Modificado)\s+([\d\.,]+(?:\s*[kmg])?)\s+(.+?)\s*$'
+  $p = $null
   try {
-    $p = Start-Process -FilePath "robocopy.exe" -ArgumentList $argLine `
-      -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+    # Process .NET: Start-Process + Redirect perde ExitCode do robocopy
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'robocopy.exe'
+    $psi.Arguments = $argLine
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $p = [Diagnostics.Process]::Start($psi)
+    # Drenar stdout/err em background (mensagem "Arquivo de Log") para nao bloquear
+    $stdoutTask = $p.StandardOutput.ReadToEndAsync()
+    $stderrTask = $p.StandardError.ReadToEndAsync()
 
     while (-not $p.HasExited) {
       Start-Sleep -Seconds ([math]::Max(1, $IntervalSec))
-      $pctHint = $null
-      try {
-        $tail = @(Get-Content -LiteralPath $outFile -Tail 8 -ErrorAction SilentlyContinue)
-        foreach ($line in $tail) {
-          if ("$line" -match '([\d.]+)\s*%') { $pctHint = $Matches[1] }
-        }
+      Update-RobocopyProgressState -State $st -OutFile $outFile -FileLineRe $fileLineRe
+
+      $parts = [System.Collections.Generic.List[string]]::new()
+      [void]$parts.Add($Label)
+      if ($st.CurrentFile) {
+        $fileBit = [string]$st.CurrentFile
+        if ($null -ne $st.CurrentPct) { $fileBit += (" {0}%" -f $st.CurrentPct) }
+        elseif ([int64]$st.CurrentSize -gt 0) { $fileBit += (" ({0})" -f (Format-Bytes ([int64]$st.CurrentSize))) }
+        [void]$parts.Add($fileBit)
       }
-      catch { }
-      $status = if ($pctHint) {
-        ("{0} — arquivo atual {1}% ({2})" -f $Label, $pctHint, (Format-Elapsed $sw.Elapsed))
+
+      if ($null -ne $ExpectedFiles -and $ExpectedFiles -gt 0) {
+        $left = [math]::Max(0, $ExpectedFiles - [int]$st.FilesDone)
+        [void]$parts.Add(("{0}/{1} arq (faltam {2})" -f $st.FilesDone, $ExpectedFiles, $left))
       }
-      else {
-        ("{0} — em andamento ({1})" -f $Label, (Format-Elapsed $sw.Elapsed))
+      elseif ([int]$st.FilesDone -gt 0) {
+        [void]$parts.Add(("{0} arq" -f $st.FilesDone))
       }
-      Write-Heartbeat -Activity $Activity -Status $status -ForceHost
+
+      $frac = 0.0
+      if ($null -ne $st.CurrentPct) {
+        $frac = [math]::Min(1.0, [double]$st.CurrentPct / 100.0)
+      }
+      $bytesDone = [int64]([int64]$st.BytesCommitted + [math]::Round([int64]$st.PendingSize * $frac))
+      if ($null -ne $ExpectedBytes -and $ExpectedBytes -gt 0) {
+        $shown = [math]::Min($bytesDone, [int64]$ExpectedBytes)
+        [void]$parts.Add(("{0}/{1}" -f (Format-Bytes $shown), (Format-Bytes $ExpectedBytes)))
+      }
+      elseif ($bytesDone -gt 0) {
+        [void]$parts.Add((Format-Bytes $bytesDone))
+      }
+
+      if ($bytesDone -gt 0 -and $sw.Elapsed.TotalSeconds -ge 2) {
+        [void]$parts.Add((Format-Rate ($bytesDone / $sw.Elapsed.TotalSeconds)))
+      }
+
+      [void]$parts.Add((Format-Elapsed $sw.Elapsed))
+
+      if ($null -ne $ExpectedBytes -and $ExpectedBytes -gt 0 -and $bytesDone -gt 0) {
+        [void]$parts.Add(("ETA ~{0}" -f (Format-EtaFromBytes -Elapsed $sw.Elapsed -DoneBytes $bytesDone -TotalBytes $ExpectedBytes)))
+      }
+      elseif ($null -ne $ExpectedFiles -and $ExpectedFiles -gt 0 -and [int]$st.FilesDone -gt 0) {
+        [void]$parts.Add(("ETA ~{0}" -f (Format-Eta -Elapsed $sw.Elapsed -Done ([int]$st.FilesDone) -Total $ExpectedFiles)))
+      }
+
+      if ($DestPath -and ((Get-Date) - $lastFreeCheck).TotalSeconds -ge 30) {
+        $free = Get-PathFreeBytes $DestPath
+        if ($null -ne $free) { [void]$parts.Add(("livre {0}" -f (Format-Bytes $free))) }
+        $lastFreeCheck = Get-Date
+      }
+
+      $pctComplete = -1
+      if ($null -ne $ExpectedBytes -and $ExpectedBytes -gt 0 -and $bytesDone -gt 0) {
+        $pctComplete = [math]::Min(99, [int](($bytesDone * 100.0) / $ExpectedBytes))
+      }
+      elseif ($null -ne $ExpectedFiles -and $ExpectedFiles -gt 0 -and [int]$st.FilesDone -gt 0) {
+        $pctComplete = [math]::Min(99, [int](([int]$st.FilesDone * 100.0) / $ExpectedFiles))
+      }
+
+      Write-Heartbeat -Activity $Activity -Status ($parts -join ' | ') -PercentComplete $pctComplete -ForceHost
     }
 
-    # garantir exit code
-    if (-not $p.HasExited) { $p.WaitForExit() }
+    $p.WaitForExit()
+    try { [void]$stdoutTask.Result } catch { }
+    try { [void]$stderrTask.Result } catch { }
+    # Consumir o restante do log (copias rapidas podem terminar antes do 1o heartbeat)
+    Update-RobocopyProgressState -State $st -OutFile $outFile -FileLineRe $fileLineRe
     $code = [int]$p.ExitCode
+    if ([int64]$st.PendingSize -gt 0) {
+      $st.BytesCommitted = [int64]$st.BytesCommitted + [int64]$st.PendingSize
+      $st.PendingSize = [int64]0
+    }
+    $bytesDone = [int64]$st.BytesCommitted
     $output = @()
-    try { $output = @(Get-Content -LiteralPath $outFile -ErrorAction SilentlyContinue) } catch { }
-    try { $output += @(Get-Content -LiteralPath $errFile -ErrorAction SilentlyContinue) } catch { }
-    return [PSCustomObject]@{ ExitCode = $code; Output = @($output | ForEach-Object { "$_" }) }
+    try { $output = @(Get-Content -LiteralPath $outFile -Encoding Default -ErrorAction SilentlyContinue) } catch { }
+
+    $summary = ("{0} — concluido ({1})" -f $Label, (Format-Elapsed $sw.Elapsed))
+    if ([int]$st.FilesDone -gt 0) { $summary += (" | {0} arq" -f $st.FilesDone) }
+    if ($bytesDone -gt 0) { $summary += (" | {0}" -f (Format-Bytes $bytesDone)) }
+    if ($bytesDone -gt 0 -and $sw.Elapsed.TotalSeconds -ge 1) {
+      $summary += (" | media {0}" -f (Format-Rate ($bytesDone / $sw.Elapsed.TotalSeconds)))
+    }
+    Write-Heartbeat -Activity $Activity -Status $summary -PercentComplete 100 -ForceHost
+
+    return [PSCustomObject]@{
+      ExitCode   = $code
+      Output     = @($output | ForEach-Object { "$_" })
+      FilesSeen  = [int]$st.FilesDone
+      BytesSeen  = $bytesDone
+      ElapsedSec = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+    }
   }
   finally {
-    Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
+    if ($null -ne $p) { try { $p.Dispose() } catch { } }
+    Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue
   }
 }
